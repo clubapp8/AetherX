@@ -40,12 +40,19 @@
 
 - workflow: خروجی‌ها به جای Artifacts در Release آپلود می‌شوند. در GitHub اجرا نشده.
 
+- قدم 10c (context.rs, modes/): اسکن gateway در MASQUE و WireGuard با تغییر شبکه لغو و از نو شروع
+  می‌شود. --auto و بررسی gateway قبلی پوشش داده نشده‌اند. تست نشده (نه build و نه test).
+
+- قدم 11 (control_stdio.rs جدید): --control stdio با دستورهای status و network_changed و stop، و رویدادهای
+  status و error و stopping (هر خط یک JSON روی stdout). بستن stdin هم هسته را می‌بندد. در حالت فقط Tor یا
+  فقط Psiphon دستور stop کار نمی‌کند. تست نشده (نه build و نه test).
+
 تست نشده:
 - خواندن شناسه روی دستگاه واقعی (ویندوز، مک، اندروید).
 - همه موارد قدم 05 تا 07 روی شبکه فیلترشده واقعی (و ادعای SNI روی 162.159.198.x).
 - build ویندوز، مک، اندروید، و خود workflow در GitHub.
 
-قدم بعدی: اول build و test قدم 09 در GitHub Actions؛ بعد 10c — لغو تلاش اتصال در حال اجرا هنگام تغییر شبکه
+قدم بعدی: اول build و test قدم 09 در GitHub Actions؛ بعد 12 — اسکن smart و backoff تصادفی و سقف دیتا
 - اگر کاربر خطای build در GitHub فرستاد، اول آن رفع شود.
 
-باقی‌مانده: 01 (سکوهای دیگر) و 10 تا 22.
+باقی‌مانده: 01 (سکوهای دیگر) و 12 تا 22.

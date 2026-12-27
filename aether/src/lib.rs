@@ -10,6 +10,7 @@ pub mod config;
 pub mod consts;
 pub mod context;
 pub mod control;
+mod control_stdio;
 pub mod dns;
 pub mod doctor;
 pub mod ech;
@@ -234,6 +235,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     // A host app reports network changes itself; the command line has to look.
     if crate::context::current().is_none() {
         reporter.push(netwatch::spawn());
+    }
+    control_stdio::check_setting()?;
+    if control_stdio::enabled() {
+        reporter.push(control_stdio::spawn());
     }
 
     install_netstack_panic_guard();
@@ -521,6 +526,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     // and child processes (psiphon/tor) are always cleaned up before exit.
     tokio::select! {
         res = until_core_end(session, core_ended) => res,
+        () = control_stdio::stop_requested() => {
+            log::info!("[*] stop requested over --control; closing tunnel cleanly");
+            Ok(())
+        }
         () = tun::shutdown_signal() => {
             if tun_active {
                 log::info!("[*] shutdown signal received; tearing down TUN and restoring routes");

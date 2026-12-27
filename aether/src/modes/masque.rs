@@ -483,15 +483,19 @@ pub(crate) async fn run_masque(
                     None => {
                         let now = Instant::now();
                         let want_peers = (crate::h2_pool::configured_pool_size() * 2).clamp(4, 8);
-                        match hunt_masque_peers_avoiding_ports(
+                        let scan = hunt_masque_peers_avoiding_ports(
                             &identity,
                             &mode_str,
                             ip,
                             &strikes.left_out(now),
                             &strikes.left_out_ports(now),
                             want_peers,
-                        )
-                        .await
+                        );
+                        let Some(found) = crate::context::unless_network_changes(scan).await else {
+                            log::info!("[*] network changed during the scan; starting over");
+                            continue;
+                        };
+                        match found
                         {
                             Ok(picked) => {
                                 let profile = noize_profile();

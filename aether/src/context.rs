@@ -391,6 +391,18 @@ pub async fn sleep_unless_network_changes(delay: std::time::Duration) {
     }
 }
 
+/// Runs `work`, dropping it with None if the network changes first: what it was finding
+/// out belonged to the old network.
+pub async fn unless_network_changes<F: Future>(work: F) -> Option<F::Output> {
+    let Some(mut changes) = subscribe_network_change() else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        out = work => Some(out),
+        Ok(()) = changes.changed() => None,
+    }
+}
+
 pub fn injected_system_dns() -> Vec<IpAddr> {
     current().map(|ctx| ctx.system_dns()).unwrap_or_default()
 }
@@ -398,6 +410,17 @@ pub fn injected_system_dns() -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn work_is_dropped_when_the_network_changes() {
+        assert_eq!(unless_network_changes(async { 7 }).await, Some(7));
+        let dropped = unless_network_changes(async {
+            notify_cli_network_changed();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(dropped, None);
+    }
     use std::ffi::CStr;
     use std::sync::Mutex;
 

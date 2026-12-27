@@ -625,8 +625,12 @@ pub(crate) async fn run_wireguard(
                     } else {
                         let excluded: HashSet<SocketAddr> =
                             endpoint_cooldowns.keys().copied().collect();
-                        match hunt_wg_peer(&identity, &ordered_candidates, &mode_str, ip, &excluded)
-                            .await
+                        let scan = hunt_wg_peer(&identity, &ordered_candidates, &mode_str, ip, &excluded);
+                        let Some(found) = crate::context::unless_network_changes(scan).await else {
+                            log::info!("[*] network changed during the scan; starting over");
+                            continue;
+                        };
+                        match found
                         {
                             Ok(selected) => selected,
                             Err(e) => {

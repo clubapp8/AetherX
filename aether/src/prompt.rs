@@ -33,7 +33,8 @@ pub(crate) async fn prompt_line(prompt: &str) -> Option<String> {
     use std::io::IsTerminal;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    if !std::io::stdin().is_terminal() {
+    // Under --control, stdin carries commands and stdout events.
+    if crate::control_stdio::enabled() || !std::io::stdin().is_terminal() {
         return None;
     }
 

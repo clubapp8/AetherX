@@ -108,6 +108,7 @@ Connection:
   --exit-loc-secs <n>      how often to recheck the exit country (default 60)
   --stats                  log how much has gone up and down and how long the
                            tunnel has been up (off by default)
+  --control stdio          take JSON commands on stdin, report events on stdout
   --stats-secs <n>         how often to log that line (default 60)
   --quick-reconnect        auto-accept reconnecting with the last known working gateway
   --no-quick-reconnect     always scan fresh, ignore any saved last-connection gateway
@@ -917,6 +918,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--egress-iface" => set("AETHER_EGRESS_IFACE", next_value!()),
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
             "--exit-loc-secs" => set("AETHER_EXIT_LOC_SECS", next_value!()),
+            "--control" => set("AETHER_CONTROL", next_value!()),
             "--stats" => set("AETHER_STATS", "1"),
             "--stats-secs" => set("AETHER_STATS_SECS", next_value!()),
             "--quick-reconnect" => set("AETHER_QUICK_RECONNECT", "1"),
