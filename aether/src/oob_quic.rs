@@ -1902,27 +1902,31 @@ mod tests {
             .send(Control::Migrate)
             .await
             .expect("send migrate");
+        // The control and data channels are separate, so a single packet can still
+        // leave on the old port before Migrate is handled. Keep probing until the
+        // server has seen the new port.
         let sample_ip_2 = masque::build_dns_probe_packet(Ipv4Addr::new(172, 16, 0, 2));
-        chans
-            .outbound_tx
-            .send(sample_ip_2.clone())
-            .await
-            .expect("send post-migrate ip");
-        let got_post_migrate = tokio::time::timeout(Duration::from_secs(3), async {
-            while let Some(pkt) = inbound.recv().await {
-                if pkt == sample_ip_2 {
-                    return true;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                chans
+                    .outbound_tx
+                    .send(sample_ip_2.clone())
+                    .await
+                    .expect("send post-migrate ip");
+                loop {
+                    let pkt = inbound.recv().await.expect("inbound closed after migrate");
+                    if pkt == sample_ip_2 {
+                        break;
+                    }
                 }
+                if direct_ports.lock().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            false
         })
         .await
-        .expect("post-migrate echo timeout");
-        assert!(got_post_migrate, "data must continue flowing after Control::Migrate");
-        assert!(
-            direct_ports.lock().len() >= 2,
-            "Control::Migrate must hop to a fresh local UDP port"
-        );
+        .expect("Control::Migrate must hop to a fresh local UDP port and keep data flowing");
 
         let _ = chans.ctrl_tx.send(Control::Close).await;
         client_task.abort();

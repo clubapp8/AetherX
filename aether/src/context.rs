@@ -363,8 +363,32 @@ pub fn subscribe_power() -> Option<watch::Receiver<bool>> {
     current().map(|ctx| ctx.subscribe_power())
 }
 
+/// The network generation of the command line, which runs without an instance.
+fn cli_network() -> &'static watch::Sender<u64> {
+    static SENDER: OnceLock<watch::Sender<u64>> = OnceLock::new();
+    SENDER.get_or_init(|| watch::channel(0u64).0)
+}
+
+pub(crate) fn notify_cli_network_changed() {
+    cli_network().send_modify(|generation| *generation += 1);
+}
+
 pub fn subscribe_network_change() -> Option<watch::Receiver<u64>> {
-    current().map(|ctx| ctx.subscribe_network())
+    Some(match current() {
+        Some(ctx) => ctx.subscribe_network(),
+        None => cli_network().subscribe(),
+    })
+}
+
+/// A wait between two connection attempts, cut short when the network changes.
+pub async fn sleep_unless_network_changes(delay: std::time::Duration) {
+    let Some(mut changes) = subscribe_network_change() else {
+        return tokio::time::sleep(delay).await;
+    };
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        Ok(()) = changes.changed() => {}
+    }
 }
 
 pub fn injected_system_dns() -> Vec<IpAddr> {

@@ -23,7 +23,7 @@ AetherX — راهنمای ادامه کار (اول این فایل را بخو
 1) یک ریپو در GitHub بساز و محتوای این پوشه را آپلود کن (پوشه‌های مخفی .github و aether/.cargo هم باید بروند؛ از GitHub Desktop استفاده کن،
    چون آپلود از مرورگر بیشتر از ۱۰۰ فایل را یک‌جا قبول نمی‌کند).
 2) تب Actions > aetherx-build > Run workflow.
-3) خروجی‌ها در Artifacts همان اجرا هستند. اگر قرمز شد، متن خطا را در چت بفرست.
+3) خروجی‌ها در بخش Releases ریپو با تگ aetherx-build-<شماره اجرا> هستند (نه در Artifacts). اگر قرمز شد، متن خطا را در چت بفرست.
 
 تست فوری (قبل از هر کدنویسی):
 باینری آماده همین سورس:
@@ -45,3 +45,8 @@ https://github.com/TGIR0/Aether/releases/tag/nightly-2026.12.26-d3c4377
   فقط مرجع است؛ نام و لوگوی آن را استفاده نکن (TRADEMARK.md خودش را ببین).
   لینک اصلی: https://github.com/hamvex/AetherGUI/archive/refs/heads/main.zip
 - کتابخانه‌های Rust و NDK را خود GitHub Actions دانلود می‌کند.
+
+فهرست SNI بدون build (قدم 04):
+فایل aether-sni.txt را کنار aether.toml بگذار (نمونه: aetherx/aether-sni.example.txt). در اجرای بعدی خودکار
+خوانده می‌شود. اگر --masque-sni یا --masque-sni-file بدهی، آن‌ها اولویت دارند. فایل خراب نادیده گرفته می‌شود
+و هشدار آن در لاگ می‌آید.

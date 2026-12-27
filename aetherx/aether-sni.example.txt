@@ -1,0 +1,5 @@
+# این فایل را با نام aether-sni.txt کنار aether.toml بگذار (پیش‌فرض: پوشه‌ای که aether در آن اجرا می‌شود).
+# هر خط یک نام. none یعنی بدون SNI ، auto یعنی فهرست داخلی ، بعد از # توضیح است.
+www.cloudflare.com
+speed.cloudflare.com
+none

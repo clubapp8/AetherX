@@ -16,6 +16,8 @@ aether-lastconn.toml
 aether-masque-lastconn.toml
 *-secondary.toml
 *-lastconn.toml
+*-lastconn.toml.*
+*-strategy.toml.net-*
 *.toml.corrupt
 .*.toml.*.tmp
 *.pem

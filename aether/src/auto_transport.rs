@@ -94,6 +94,7 @@ pub fn apply_default_protocol() {
             .unwrap_or(false);
         if !has_protocol {
             crate::settings::set("AETHER_PROTOCOL", "masque");
+            crate::settings::set(crate::auto_fallback::DEFAULTED_PROTOCOL, "1");
         }
     }
 }
@@ -136,6 +137,12 @@ pub struct TransportProfile {
     pub noize_profile: String,
     #[serde(default)]
     pub rtt_ms: u64,
+    /// Connected with an ECH key that --auto looked up itself.
+    #[serde(default)]
+    pub ech: bool,
+    /// The opener to use, empty for the default order.
+    #[serde(default)]
+    pub opener: String,
 }
 
 fn default_frag_mode() -> String {
@@ -256,6 +263,8 @@ pub struct StrategyWave {
     pub snis: Vec<String>,
     pub frag_mode: &'static str,
     pub noize_profile: &'static str,
+    pub ech: bool,
+    pub opener: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,20 +274,36 @@ pub enum TransportPreference {
     H3Only,
 }
 
+/// `file_snis` is the user's SNI list file and takes the place of the built-in pool.
+/// `alt_opener` is the second opener the settings allow, if any. `try_ech` is false when
+/// the session already offers ECH (--ech).
 pub fn build_waves(
     transport_pref: TransportPreference,
     user_sni: Option<&str>,
     forced_peer: Option<SocketAddr>,
+    file_snis: Option<&[String]>,
+    alt_opener: Option<&str>,
+    try_ech: bool,
 ) -> Vec<StrategyWave> {
     let mut snis: Vec<String> = Vec::new();
     if let Some(custom) = user_sni.map(str::trim).filter(|s| !s.is_empty()) {
         snis.push(custom.to_string());
     }
-    for entry in AUTO_SNI_POOL {
+    let listed: Vec<&str> = match file_snis {
+        Some(names) => names.iter().map(String::as_str).collect(),
+        None => AUTO_SNI_POOL.to_vec(),
+    };
+    for entry in listed {
         if !snis.iter().any(|s| s == entry) {
-            snis.push((*entry).to_string());
+            snis.push(entry.to_string());
         }
     }
+    // A list of the user's own is tried whole.
+    let (h3_snis, h2_snis) = match file_snis {
+        Some(_) => (snis.len(), snis.len()),
+        None => (2, 4),
+    };
+    let own_snis = file_snis.is_some() || user_sni.is_some_and(|s| !s.trim().is_empty());
 
     let h3_ports = forced_peer
         .map(|p| vec![p.port()])
@@ -296,17 +321,21 @@ pub fn build_waves(
             label: "h3-dedicated",
             transport: "h3",
             ports: h3_ports.clone(),
-            snis: snis.iter().take(2).cloned().collect(),
+            snis: snis.iter().take(h3_snis).cloned().collect(),
             frag_mode: "off",
             noize_profile: "stealth",
+            ech: false,
+            opener: String::new(),
         });
         waves.push(StrategyWave {
             label: "h3-aggressive",
             transport: "h3",
             ports: h3_ports,
-            snis: snis.iter().take(2).cloned().collect(),
+            snis: snis.iter().take(h3_snis).cloned().collect(),
             frag_mode: "off",
             noize_profile: "gfw",
+            ech: false,
+            opener: String::new(),
         });
     }
     if transport_pref != TransportPreference::H3Only {
@@ -314,31 +343,77 @@ pub fn build_waves(
             label: "h2-dedicated-clean",
             transport: "h2",
             ports: h2_dedicated,
-            snis: snis.iter().take(4).cloned().collect(),
+            snis: snis.iter().take(h2_snis).cloned().collect(),
             frag_mode: "off",
             noize_profile: "",
+            ech: false,
+            opener: String::new(),
         });
         waves.push(StrategyWave {
             label: "h2-sni-fragment",
             transport: "h2",
             ports: h2_all.clone(),
-            snis: snis.iter().take(4).cloned().collect(),
+            snis: snis.iter().take(h2_snis).cloned().collect(),
             frag_mode: "sni",
             noize_profile: "",
+            ech: false,
+            opener: String::new(),
         });
         waves.push(StrategyWave {
             label: "h2-chunk-fragment",
             transport: "h2",
             ports: h2_all,
-            snis: snis.iter().take(4).cloned().collect(),
+            snis: snis.iter().take(h2_snis).cloned().collect(),
             frag_mode: "chunk",
             noize_profile: "",
+            ech: false,
+            opener: String::new(),
         });
+    }
+    // Last resorts, after everything above has failed.
+    let h3 = transport_pref != TransportPreference::H2Only;
+    let h2 = transport_pref != TransportPreference::H3Only;
+    let base: Vec<StrategyWave> = waves.clone();
+    let first_of = |transport: &str| base.iter().find(|w| w.transport == transport);
+    let mut extra = |label, transport: &str, snis: Option<Vec<String>>, ech, opener: &str| {
+        if let Some(wave) = first_of(transport) {
+            waves.push(StrategyWave {
+                label,
+                snis: snis.unwrap_or_else(|| wave.snis.iter().take(1).cloned().collect()),
+                ech,
+                opener: opener.to_string(),
+                ..wave.clone()
+            });
+        }
+    };
+    if !own_snis {
+        let none = || Some(vec!["none".to_string()]);
+        if h2 {
+            extra("h2-no-sni", "h2", none(), false, "");
+        }
+        if h3 {
+            extra("h3-no-sni", "h3", none(), false, "");
+        }
+    }
+    if let Some(opener) = alt_opener.filter(|_| h3) {
+        extra("h3-alt-opener", "h3", None, false, opener);
+    }
+    if try_ech {
+        if h2 {
+            extra("h2-ech", "h2", None, true, "");
+        }
+        if h3 {
+            extra("h3-ech", "h3", None, true, "");
+        }
     }
     waves
 }
 
 pub fn apply_profile_settings(profile: &TransportProfile) {
+    crate::opener::forget();
+    if !profile.opener.is_empty() {
+        crate::opener::adopt_named(&profile.opener);
+    }
     crate::settings::set(
         "AETHER_MASQUE_HTTP2",
         if profile.transport == "h2" { "1" } else { "0" },
@@ -454,10 +529,7 @@ fn transport_preference_from_env() -> TransportPreference {
     }
 }
 
-fn configured_ip_families(
-    ip_auto_v6: bool,
-    forced_peer: Option<SocketAddr>,
-) -> Vec<&'static str> {
+fn configured_ip_families(ip_auto_v6: bool, forced_peer: Option<SocketAddr>) -> Vec<&'static str> {
     if let Some(peer) = forced_peer {
         return vec![if peer.is_ipv6() { "v6" } else { "v4" }];
     }
@@ -519,6 +591,7 @@ async fn probe_wave_step(
     peers: &[SocketAddr],
     noize_cfg: &noize::NoizeConfig,
 ) -> Vec<(SocketAddr, u64)> {
+    // The caller has set the session's ECH key for this step, see `use_profile`.
     let limit = crate::sysprofile::cap_concurrency(WAVE_CONCURRENCY).max(1);
     let mut probing = stream::iter(peers.iter().copied())
         .map(|peer| {
@@ -604,6 +677,47 @@ async fn consumer_h3_udp_reachable() -> bool {
     false
 }
 
+/// The ECH keys of a run: the session's own (--ech) and the one --auto looks up.
+#[derive(Default)]
+struct EchKeys {
+    base: Option<Vec<u8>>,
+    looked_up: Option<Option<Vec<u8>>>,
+}
+
+impl EchKeys {
+    /// The key for a step, looked up once when first needed. None if it needs one and
+    /// the lookup failed.
+    async fn for_step(&mut self, ech: bool) -> Option<Option<Vec<u8>>> {
+        if !ech {
+            return Some(self.base.clone());
+        }
+        if self.looked_up.is_none() {
+            let key = match crate::dns::fetch_ech_config(&crate::dns::SESSION_ECH).await {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    log::warn!("[-] auto: no ECH key, skipping the ECH waves: {e}");
+                    None
+                }
+            };
+            self.looked_up = Some(key);
+        }
+        self.looked_up.clone().flatten().map(Some)
+    }
+}
+
+/// Applies `profile` and pins its server name until the guard drops, so that an SNI list
+/// file cannot replace the name a step means to use.
+fn use_profile(
+    profile: &TransportProfile,
+    ech: Option<Vec<u8>>,
+) -> Option<crate::sni::SessionSniGuard> {
+    apply_profile_settings(profile);
+    tls::use_ech(ech);
+    crate::sni::SniSpec::parse(&profile.sni)
+        .ok()
+        .map(|spec| crate::sni::SessionSniGuard::set(spec.render()))
+}
+
 async fn discover_profile(
     identity: &account::Identity,
     ip_families: &[&str],
@@ -612,6 +726,7 @@ async fn discover_profile(
     forced_peer: Option<SocketAddr>,
     user_noize: Option<&str>,
     noize_cfg: &noize::NoizeConfig,
+    ech_keys: &mut EchKeys,
 ) -> Option<(TransportProfile, usize, Vec<(SocketAddr, u64)>)> {
     if waves.is_empty() || ip_families.is_empty() {
         return None;
@@ -640,6 +755,9 @@ async fn discover_profile(
             if peers.is_empty() {
                 continue;
             }
+            let Some(ech) = ech_keys.for_step(wave.ech).await else {
+                continue;
+            };
             let wave_noize = if let Some(pinned) = user_noize {
                 if wave.label == "h3-aggressive" {
                     "gfw".to_string()
@@ -655,7 +773,11 @@ async fn discover_profile(
                 ip_family,
                 wave.transport,
                 wave.frag_mode,
-                if wave_noize.is_empty() { "-" } else { wave_noize.as_str() },
+                if wave_noize.is_empty() {
+                    "-"
+                } else {
+                    wave_noize.as_str()
+                },
                 peers.len()
             );
             for (sni_idx, sni) in wave.snis.iter().enumerate() {
@@ -667,10 +789,11 @@ async fn discover_profile(
                     frag_mode: wave.frag_mode.to_string(),
                     noize_profile: wave_noize.clone(),
                     rtt_ms: 0,
+                    ech: wave.ech,
+                    opener: wave.opener.clone(),
                 };
-                apply_profile_settings(&probe_profile);
-                let (_, step_noize) =
-                    effective_noize_for_profile(&probe_profile, None, noize_cfg);
+                let _sni = use_profile(&probe_profile, ech.clone());
+                let (_, step_noize) = effective_noize_for_profile(&probe_profile, None, noize_cfg);
                 // Sweep the full diversified peer set on the first SNI; trim follow-up SNI
                 // retries so blackholed IPs do not multiply wave latency across every SNI.
                 let slice = if sni_idx == 0 || wave.transport != "h2" || forced_peer.is_some() {
@@ -698,6 +821,7 @@ pub(crate) async fn run(
     listeners: Listeners,
     lastconn_path: String,
     ip_auto_v6: bool,
+    base_config: String,
 ) -> Result<()> {
     let forced_peer = match crate::settings::var("AETHER_PEER") {
         Ok(raw) if !raw.trim().is_empty() => {
@@ -723,17 +847,47 @@ pub(crate) async fn run(
         .filter(|s| !s.is_empty());
     let (noize_profile, noize_cfg) = configured_noize();
     let profile_file = strategy_path(&lastconn_path);
-    let waves = build_waves(transport_pref, user_sni.as_deref(), forced_peer);
+    match crate::netid::current() {
+        Some(id) => log::info!("[*] auto: network id {id}"),
+        None => log::info!("[*] auto: network id unknown"),
+    }
+    let file_snis = crate::sni::file_names()?;
+    let mut ech_keys = EchKeys {
+        base: tls::session_ech(),
+        looked_up: None,
+    };
+    crate::opener::forget();
+    let alt_opener = crate::opener::candidates()?.get(1).map(ToString::to_string);
+    let waves = build_waves(
+        transport_pref,
+        user_sni.as_deref(),
+        forced_peer,
+        file_snis.as_deref(),
+        alt_opener.as_deref(),
+        ech_keys.base.is_none(),
+    );
 
+    let choices = crate::auto_fallback::Choices {
+        protocol: !crate::settings::flag(crate::auto_fallback::DEFAULTED_PROTOCOL),
+        transport: transport_pref != TransportPreference::Any,
+        peer: forced_peer.is_some(),
+        zero_trust: prober::zero_trust_mode(),
+        carrier: crate::upstream::configured().is_some(),
+    };
+    let mut failed_rounds = 0u32;
+    let mut stalls = 0u32;
     let mut active_profile: Option<TransportProfile> = None;
-    if let Some(saved) = load_profile(&profile_file) {
+    if let Some(saved) = load_profile(&lastconn::network_source(&profile_file)) {
         if profile_matches_constraints(
             &saved,
             transport_pref,
             user_sni.as_deref(),
             forced_peer,
             &ip_families,
-        ) {
+        ) && file_snis
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&saved.sni)))
+        {
             if !cached_rtt_acceptable(saved.rtt_ms, forced_peer) {
                 log::info!(
                     "[*] auto: cached strategy {} has high RTT ({}ms > {}ms); probing for a faster peer",
@@ -750,16 +904,13 @@ pub(crate) async fn run(
                     saved.sni,
                     saved.frag_mode
                 );
-                apply_profile_settings(&saved);
+                let saved_ech = ech_keys.for_step(saved.ech).await;
+                let _sni = use_profile(&saved, saved_ech.unwrap_or_default());
                 let (_, verify_noize) =
                     effective_noize_for_profile(&saved, user_noize.as_deref(), &noize_cfg);
-                if let Some(live_rtt_dur) = quick_verify_masque_peer_rtt(
-                    &identity,
-                    peer,
-                    tls::session_ech(),
-                    verify_noize,
-                )
-                .await
+                if let Some(live_rtt_dur) =
+                    quick_verify_masque_peer_rtt(&identity, peer, tls::session_ech(), verify_noize)
+                        .await
                 {
                     let live_rtt = live_rtt_dur.as_millis() as u64;
                     if cached_rtt_acceptable(live_rtt, forced_peer) {
@@ -797,6 +948,7 @@ pub(crate) async fn run(
                 forced_peer,
                 user_noize.as_deref(),
                 &noize_cfg,
+                &mut ech_keys,
             )
             .await
             {
@@ -815,7 +967,7 @@ pub(crate) async fn run(
                         },
                         found.rtt_ms
                     );
-                    save_profile(&profile_file, &found);
+                    save_profile(&lastconn::network_target(&profile_file), &found);
                     let carrier = if found.transport == "h2" {
                         lastconn::CARRIER_MASQUE_H2
                     } else {
@@ -846,6 +998,14 @@ pub(crate) async fn run(
                     if crate::watchdog::wait_if_network_offline(forced_peer.map(|p| p.ip())).await {
                         continue;
                     }
+                    failed_rounds = failed_rounds.saturating_add(1);
+                    if choices.allow_fallback() && crate::auto_fallback::due(failed_rounds) {
+                        tls::use_ech(ech_keys.base.clone());
+                        let tun = listeners.tun_enabled();
+                        if let Some(found) = crate::auto_fallback::find(&base_config, tun).await {
+                            return crate::auto_fallback::run(found, listeners, &base_config).await;
+                        }
+                    }
                     log::warn!("[-] auto: no strategy answered across all waves; retrying");
                     tokio::time::sleep(masque_reconnect_delay()).await;
                     continue;
@@ -853,7 +1013,11 @@ pub(crate) async fn run(
             },
         };
 
-        apply_profile_settings(&profile);
+        let Some(ech) = ech_keys.for_step(profile.ech).await else {
+            active_profile = None;
+            continue;
+        };
+        let _sni = use_profile(&profile, ech);
         let peer = match profile.peer_addr() {
             Some(p) => p,
             None => {
@@ -882,6 +1046,9 @@ pub(crate) async fn run(
             Ok(()) => log::warn!("[-] auto: MASQUE tunnel closed after {lasted:?}"),
             Err(e) => {
                 let msg = e.to_string();
+                if msg.contains(crate::watchdog::STALLED) {
+                    stalls = stalls.saturating_add(1);
+                }
                 degraded_h3 = profile.transport == "h3" && is_quic_loss_degraded(&msg);
                 log::warn!("[-] auto: MASQUE tunnel ended after {lasted:?}: {msg}");
             }
@@ -889,6 +1056,17 @@ pub(crate) async fn run(
 
         if crate::watchdog::wait_if_network_offline(Some(peer.ip())).await {
             continue;
+        }
+
+        if lasted >= Duration::from_secs(HEALTHY_TUNNEL_SECS) {
+            stalls = 0;
+        } else if choices.allow_fallback() && crate::auto_fallback::due_after_stalls(stalls) {
+            stalls = stalls.saturating_add(1);
+            tls::use_ech(ech_keys.base.clone());
+            let tun = listeners.tun_enabled();
+            if let Some(found) = crate::auto_fallback::find(&base_config, tun).await {
+                return crate::auto_fallback::run(found, listeners, &base_config).await;
+            }
         }
 
         if degraded_h3 {
@@ -953,6 +1131,8 @@ mod tests {
             frag_mode: "sni".into(),
             noize_profile: "stealth".into(),
             rtt_ms: 88,
+            ech: false,
+            opener: String::new(),
         };
         assert!(profile.is_valid());
         let encoded = toml::to_string_pretty(&profile).unwrap();
@@ -1021,9 +1201,49 @@ mod tests {
     }
 
     #[test]
+    fn last_resort_waves_follow_the_options() {
+        let labels =
+            |waves: &[StrategyWave]| -> Vec<&str> { waves.iter().map(|w| w.label).collect() };
+        let all = build_waves(
+            TransportPreference::Any,
+            None,
+            None,
+            None,
+            Some("none"),
+            true,
+        );
+        assert_eq!(
+            labels(&all)[5..],
+            [
+                "h2-no-sni",
+                "h3-no-sni",
+                "h3-alt-opener",
+                "h2-ech",
+                "h3-ech"
+            ]
+        );
+        assert!(all.iter().all(|w| w.ech == w.label.ends_with("-ech")));
+        assert_eq!(all[7].opener, "none");
+
+        let file = vec!["speed.cloudflare.com".to_string(), "none".to_string()];
+        let own = build_waves(
+            TransportPreference::H2Only,
+            None,
+            None,
+            Some(&file),
+            Some("none"),
+            false,
+        );
+        assert_eq!(own.len(), 3);
+        assert!(own.iter().all(|w| w.snis == file));
+    }
+
+    #[test]
     fn build_waves_orders_escalation_and_honors_user_preferences() {
-        let all = build_waves(TransportPreference::Any, None, None);
-        assert_eq!(all.len(), 5);
+        let all = build_waves(TransportPreference::Any, None, None, None, None, false);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[5].label, "h2-no-sni");
+        assert_eq!(all[6].label, "h3-no-sni");
         assert_eq!(all[0].label, "h3-dedicated");
         assert_eq!(all[0].noize_profile, "stealth");
         assert_eq!(all[1].label, "h3-aggressive");
@@ -1039,14 +1259,17 @@ mod tests {
             TransportPreference::H2Only,
             Some("custom.example.com"),
             Some("162.159.199.2:8095".parse().unwrap()),
+            None,
+            None,
+            false,
         );
         assert_eq!(h2_only.len(), 3);
         assert!(h2_only.iter().all(|w| w.transport == "h2"));
         assert!(h2_only.iter().all(|w| w.ports == vec![8095]));
         assert_eq!(h2_only[0].snis[0], "custom.example.com");
 
-        let h3_only = build_waves(TransportPreference::H3Only, None, None);
-        assert_eq!(h3_only.len(), 2);
+        let h3_only = build_waves(TransportPreference::H3Only, None, None, None, None, false);
+        assert_eq!(h3_only.len(), 3);
         assert_eq!(h3_only[0].label, "h3-dedicated");
         assert_eq!(h3_only[1].label, "h3-aggressive");
         assert!(h3_only.iter().all(|w| w.transport == "h3"));
@@ -1065,6 +1288,8 @@ mod tests {
             frag_mode: "sni".into(),
             noize_profile: String::new(),
             rtt_ms: 42,
+            ech: false,
+            opener: String::new(),
         };
         assert!(profile_matches_constraints(
             &saved,
@@ -1167,6 +1392,8 @@ mod tests {
             frag_mode: "chunk".into(),
             noize_profile: String::new(),
             rtt_ms: 55,
+            ech: false,
+            opener: String::new(),
         };
         // Legacy strategy.toml without `noize_profile` must remain valid.
         let legacy_parsed = parse_profile(
@@ -1214,8 +1441,12 @@ mod tests {
         let unique: std::collections::HashSet<SocketAddr> = peers.iter().copied().collect();
         assert_eq!(unique.len(), peers.len());
         let fallback = &peers[8..];
-        assert!(fallback.iter().any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 198)));
-        assert!(fallback.iter().any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 199)));
+        assert!(fallback
+            .iter()
+            .any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 198)));
+        assert!(fallback
+            .iter()
+            .any(|a| matches!(a.ip(), IpAddr::V4(v) if v.octets()[2] == 199)));
         assert!(fallback.iter().any(|a| a.port() == 4443));
         assert!(fallback.iter().any(|a| a.port() == 8095));
     }
@@ -1226,7 +1457,7 @@ mod tests {
             "masque: quic degraded: sustained packet loss 43% (43/100 packets)"
         ));
         assert!(!is_quic_loss_degraded("tunnel startup timed out after 30s"));
-        let waves = build_waves(TransportPreference::Any, None, None);
+        let waves = build_waves(TransportPreference::Any, None, None, None, None, false);
         let h2_idx = first_h2_wave_index(&waves).expect("h2 wave exists");
         assert_eq!(waves[h2_idx].transport, "h2");
         assert!(h2_idx >= 2);

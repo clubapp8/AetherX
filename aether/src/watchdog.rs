@@ -242,6 +242,50 @@ pub(crate) async fn probe_slot_health(stack: &StackHandle, timeout: Duration) ->
     ok.then(|| started.elapsed())
 }
 
+const CONFIRM_ROUNDS: usize = 3;
+const CONFIRM_PAUSE: Duration = Duration::from_secs(1);
+const CONFIRM_MIN_SMALL: usize = 2;
+
+/// Run on a new tunnel before user traffic reaches it: data has to pass for a few seconds,
+/// in small packets and in large ones. A tunnel that shakes hands and then carries nothing,
+/// or only small packets, is refused. AETHER_HEALTH_PROBE_SECS=0 turns this off with the
+/// rest of the health probes.
+pub(crate) async fn confirm_dataplane(stack: &StackHandle) -> crate::error::Result<()> {
+    if probe_interval().is_none() {
+        return Ok(());
+    }
+    let server = probe_server(stack);
+    let timeout = Duration::from_secs(FAST_PROBE_TIMEOUT_SECS);
+    let large_len = size_probe_payload_len(stack.mtu(), server.is_ipv6());
+    let (mut small, mut large) = (0usize, 0usize);
+    for round in 0..CONFIRM_ROUNDS {
+        if round > 0 {
+            tokio::time::sleep(CONFIRM_PAUSE).await;
+        }
+        let (small_ok, large_ok) = tokio::join!(
+            probe_dataplane_once(stack, server, timeout),
+            async {
+                match large_len {
+                    Some(len) => probe_dataplane_sized(stack, server, len, timeout).await,
+                    None => false,
+                }
+            }
+        );
+        small += usize::from(small_ok);
+        large += usize::from(large_ok);
+    }
+    if small >= CONFIRM_MIN_SMALL && (large_len.is_none() || large > 0) {
+        return Ok(());
+    }
+    // "no valid data" is what `sni::classify_error` reads as a data stall.
+    Err(AetherError::Other(format!(
+        "{STALLED}: {small}/{CONFIRM_ROUNDS} small and {large}/{CONFIRM_ROUNDS} large probes to {server} answered"
+    )))
+}
+
+/// How the refusal of `confirm_dataplane` starts.
+pub(crate) const STALLED: &str = "no valid data through the new tunnel";
+
 pub async fn watch_dataplane(stack: &StackHandle) -> AetherError {
     let Some(interval) = probe_interval() else {
         return std::future::pending().await;
@@ -1292,5 +1336,47 @@ mod tests {
 
         crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
         crate::settings::remove("AETHER_HEALTH_PROBE_FAILS");
+    }
+
+    /// A far end that answers DNS queries no longer than `limit` bytes.
+    async fn confirm_against(limit: usize) -> crate::error::Result<()> {
+        let (to_stack, stack_in) = tokio::sync::mpsc::channel(64);
+        let (stack_out, mut from_stack) = tokio::sync::mpsc::channel(64);
+        let stack = crate::netstack::spawn("172.16.0.2", "", 1280, stack_in, stack_out).unwrap();
+        let mock = tokio::spawn(async move {
+            while let Some(pkt) = from_stack.recv().await {
+                if let Some((src, sp, dst, dp, payload)) = test_parse_ipv4_udp(&pkt) {
+                    if dp == 53 && payload.len() >= 12 && payload.len() <= limit {
+                        let mut resp = payload[..12].to_vec();
+                        resp[2] = 0x81;
+                        resp[3] = 0x80;
+                        let ip = test_build_ipv4_udp(dst, dp, src, sp, &resp);
+                        let _ = to_stack.send(ip).await;
+                    }
+                }
+            }
+        });
+        let outcome = confirm_dataplane(&stack).await;
+        mock.abort();
+        outcome
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_tunnel_must_carry_small_and_large_packets() {
+        let _guard = crate::tls::hold_options().await;
+        crate::settings::remove("AETHER_HEALTH_PROBE_SECS");
+
+        assert!(confirm_against(512).await.is_ok());
+        for dead_or_half_dead in [0, 400] {
+            let err = confirm_against(dead_or_half_dead)
+                .await
+                .expect_err("must be refused")
+                .to_string();
+            assert!(err.contains(STALLED), "{err}");
+            assert_eq!(
+                crate::sni::classify_error(&err, 443),
+                crate::sni::FailureKind::DataStall
+            );
+        }
     }
 }

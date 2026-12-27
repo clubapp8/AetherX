@@ -534,7 +534,7 @@ pub(crate) async fn run_masque(
                                         active_sni = next;
                                     }
                                 }
-                                tokio::time::sleep(masque_reconnect_delay()).await;
+                                crate::context::sleep_unless_network_changes(masque_reconnect_delay()).await;
                                 continue;
                             }
                         }
@@ -631,7 +631,7 @@ pub(crate) async fn run_masque(
             }
         }
 
-        tokio::time::sleep(masque_reconnect_delay()).await;
+        crate::context::sleep_unless_network_changes(masque_reconnect_delay()).await;
     }
 }
 
@@ -1058,6 +1058,7 @@ pub(crate) async fn run_masque_tunnel_with_peers(
     .await?;
 
     let policy = exitloc::Policy::from_env();
+    crate::watchdog::confirm_dataplane(&hop.stack).await?;
     exitloc::settle(&hop.stack, &policy, "masque").await?;
 
     if let Some(ref tun_guard) = hop.tun_guard {
@@ -1232,6 +1233,7 @@ async fn run_masque_h2_pool(
     pool.record_rtt(first_idx, first_elapsed.as_millis() as u64);
 
     let policy = exitloc::Policy::from_env();
+    crate::watchdog::confirm_dataplane(&primary_stack).await?;
     exitloc::settle(&primary_stack, &policy, "masque").await?;
 
     let make_exit = |idx: usize, exit: TunnelExit| async move { (idx, exit.await) };

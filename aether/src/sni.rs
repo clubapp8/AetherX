@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -227,15 +228,14 @@ impl SniPool {
 
     pub fn from_env() -> Result<Self> {
         let mut combined: Vec<SniSpec> = Vec::new();
-        let has_file = match crate::settings::var("AETHER_MASQUE_SNI_FILE") {
-            Ok(path) if !path.trim().is_empty() => {
-                let trimmed = path.trim();
-                let data = std::fs::read_to_string(Path::new(trimmed))
-                    .map_err(|e| AetherError::Tls(format!("--masque-sni-file {trimmed}: {e}")))?;
-                combined.extend(Self::parse_file_contents(&data, trimmed)?.specs);
+        let has_file = match sni_file() {
+            Some(path) => {
+                let data = std::fs::read_to_string(Path::new(&path))
+                    .map_err(|e| AetherError::Tls(format!("--masque-sni-file {path}: {e}")))?;
+                combined.extend(Self::parse_file_contents(&data, &path)?.specs);
                 true
             }
-            _ => false,
+            None => false,
         };
 
         let inline = crate::settings::var("AETHER_MASQUE_SNI").unwrap_or_default();
@@ -270,6 +270,67 @@ impl SniPool {
         }
         self.specs[index % self.specs.len()].render()
     }
+}
+
+/// The SNI list picked up without a flag, looked for next to the identity config.
+pub const AUTO_SNI_FILE: &str = "aether-sni.txt";
+
+/// `aether-sni.txt` beside `config_path`, if it may be used and is a usable list.
+/// Either SNI option given by the user wins over it. A broken or unreadable file is
+/// reported and ignored, so it never stops a start the way --masque-sni-file does.
+fn auto_sni_file(config_path: &str, option_given: bool) -> Option<String> {
+    if option_given {
+        return None;
+    }
+    let path = Path::new(config_path).with_file_name(AUTO_SNI_FILE);
+    let shown = path.display().to_string();
+    let problem = match std::fs::read_to_string(&path) {
+        Ok(data) => match SniPool::parse_file_contents(&data, &shown) {
+            Ok(_) => return Some(shown),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => e.to_string(),
+    };
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        log::warn!("[-] ignoring {shown}: {problem}");
+    }
+    None
+}
+
+/// The SNI list file in effect: --masque-sni-file, else the automatic one.
+fn sni_file() -> Option<String> {
+    let given = |key: &str| {
+        crate::settings::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(path) = given("AETHER_MASQUE_SNI_FILE") {
+        return Some(path);
+    }
+    let config = crate::schema::resolve_base_config_path(crate::DEFAULT_CONFIG);
+    let path = auto_sni_file(&config, given("AETHER_MASQUE_SNI").is_some())?;
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        log::info!("[*] using the SNI list in {path}");
+    }
+    Some(path)
+}
+
+/// The entries of the SNI list file in effect, None without one. --auto builds its
+/// waves from these.
+pub(crate) fn file_names() -> Result<Option<Vec<String>>> {
+    let Some(path) = sni_file() else {
+        return Ok(None);
+    };
+    let data = std::fs::read_to_string(&path)
+        .map_err(|e| AetherError::Tls(format!("--masque-sni-file {path}: {e}")))?;
+    let pool = SniPool::parse_file_contents(&data, &path)?;
+    // `key` keeps "none" and "*.domain" as written, so the names stay the same from one
+    // run to the next.
+    Ok(Some(pool.candidates().iter().map(SniSpec::key).collect()))
 }
 
 pub fn check_sni_options() -> Result<()> {
@@ -556,13 +617,11 @@ pub fn candidates() -> Result<Vec<String>> {
     if let Some(session) = session_sni_override() {
         return Ok(vec![session]);
     }
-    if let Ok(path) = crate::settings::var("AETHER_MASQUE_SNI_FILE") {
-        if !path.trim().is_empty() {
-            let pool = SniPool::from_env()?;
-            let list: Vec<String> = pool.candidates().iter().map(SniSpec::render).collect();
-            if !list.is_empty() {
-                return Ok(list);
-            }
+    if sni_file().is_some() {
+        let pool = SniPool::from_env()?;
+        let list: Vec<String> = pool.candidates().iter().map(SniSpec::render).collect();
+        if !list.is_empty() {
+            return Ok(list);
         }
     }
     let setting = setting()?;
@@ -664,7 +723,10 @@ mod tests {
             FailureKind::RegistrationRefused
         );
         assert_eq!(
-            classify_error("identity refused: enrolling: status 401 Unauthorized: x", 443),
+            classify_error(
+                "identity refused: enrolling: status 401 Unauthorized: x",
+                443
+            ),
             FailureKind::RegistrationRefused
         );
         assert_eq!(
@@ -695,7 +757,11 @@ mod tests {
             "wireguard tunnel stale: no valid data from peer",
             "dataplane timeout",
         ] {
-            assert_eq!(classify_error(message, 443), FailureKind::DataStall, "{message}");
+            assert_eq!(
+                classify_error(message, 443),
+                FailureKind::DataStall,
+                "{message}"
+            );
         }
     }
 
@@ -891,17 +957,41 @@ mod tests {
 
     #[test]
     fn wildcard_rejects_base_exceeding_241_bytes_and_classify_catches_pin_verify_failure() {
-        let long_base = format!("{}.{}.{}.{}.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60));
+        let long_base = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60)
+        );
         assert!(long_base.len() > 241 && long_base.len() <= 253);
         assert!(SniSpec::parse(&format!("*.{long_base}")).is_err());
         assert_eq!(
             classify_error("tls: CERTIFICATE_VERIFY_FAILED", 443),
             FailureKind::CdnEcmpMiss
         );
+        assert_eq!(classify_error("status 400", 4443), FailureKind::CdnEcmpMiss);
+    }
+
+    #[test]
+    fn the_automatic_sni_file_sits_beside_the_config_and_yields_to_options() {
+        let dir = std::env::temp_dir().join(format!("aether-sni-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = dir.join("aether.toml").display().to_string();
+        let file = dir.join(AUTO_SNI_FILE);
+        let _ = std::fs::remove_file(&file);
+
+        assert_eq!(auto_sni_file(&config, false), None);
+        std::fs::write(&file, "# only a comment\n").expect("write");
+        assert_eq!(auto_sni_file(&config, false), None);
+        std::fs::write(&file, "speed.cloudflare.com # note\nnone\n").expect("write");
         assert_eq!(
-            classify_error("status 400", 4443),
-            FailureKind::CdnEcmpMiss
+            auto_sni_file(&config, false),
+            Some(file.display().to_string())
         );
+        assert_eq!(auto_sni_file(&config, true), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -618,7 +618,7 @@ pub(crate) async fn run_wireguard(
                                 log::warn!(
                                     "[-] forced peer {peer} failed with every aethernoize profile; retrying shortly"
                                 );
-                                tokio::time::sleep(wg_reconnect_delay()).await;
+                                crate::context::sleep_unless_network_changes(wg_reconnect_delay()).await;
                                 continue;
                             }
                         }
@@ -634,7 +634,7 @@ pub(crate) async fn run_wireguard(
                                     continue;
                                 }
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
-                                tokio::time::sleep(wg_reconnect_delay()).await;
+                                crate::context::sleep_unless_network_changes(wg_reconnect_delay()).await;
                                 continue;
                             }
                         }
@@ -710,7 +710,7 @@ pub(crate) async fn run_wireguard(
             );
         }
 
-        tokio::time::sleep(wg_reconnect_delay()).await;
+        crate::context::sleep_unless_network_changes(wg_reconnect_delay()).await;
     }
 }
 
@@ -803,6 +803,7 @@ async fn run_wireguard_tunnel_saving(
     )?;
 
     let policy = exitloc::Policy::from_env();
+    crate::watchdog::confirm_dataplane(&stack).await?;
     exitloc::settle(&stack, &policy, "wireguard").await?;
 
     if let Some((path, prof_name)) = save_target {

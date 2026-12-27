@@ -8,6 +8,8 @@ quiche/target/
 **/aether-*.toml
 **/*-secondary.toml
 **/*-lastconn.toml
+**/*-lastconn.toml.*
+**/*-strategy.toml.net-*
 **/*.toml.corrupt
 **/.*.toml.*.tmp
 *.pem

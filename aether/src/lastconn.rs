@@ -6,6 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::netid::NetworkId;
+
+/// Format of the cache file. A file from a newer build is neither read nor overwritten.
+pub const VERSION: u32 = 1;
+
 pub const RECENT_CAP: usize = 8;
 
 pub const CARRIER_MASQUE_H3: &str = "masque-h3";
@@ -43,6 +48,8 @@ pub struct CarrierHistory {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LastConnection {
+    #[serde(default)]
+    pub version: u32,
     pub peer: String,
     #[serde(default)]
     pub profile: String,
@@ -96,12 +103,98 @@ fn write_atomic(path: &str, contents: &str) -> std::io::Result<()> {
     outcome
 }
 
+/// The network in use. Asked every time, so a change of network is picked up.
+/// Tests stay on the unscoped file, whatever machine they run on.
+fn network() -> Option<NetworkId> {
+    if cfg!(test) {
+        None
+    } else {
+        crate::netid::current()
+    }
+}
+
+/// The file that belongs to `id`, beside `base`. With no id it is `base` itself.
+fn file_for(base: &str, id: Option<&NetworkId>) -> String {
+    match id {
+        Some(id) => format!("{base}.net-{id}"),
+        None => base.to_string(),
+    }
+}
+
+fn has_network_files(base: &str) -> bool {
+    let base = Path::new(base);
+    let Some(name) = base.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let dir = base
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{name}.net-");
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let found = e.file_name();
+            let found = found.to_string_lossy();
+            found.starts_with(&prefix) && !found.ends_with(".lock") && !found.ends_with(".tmp")
+        })
+    })
+}
+
+/// Where to read for `id`: its own file. Until any network has one, `base` as written
+/// by an older build is used.
+fn source_for(base: &str, id: Option<&NetworkId>) -> String {
+    let own = file_for(base, id);
+    if Path::new(&own).exists() || has_network_files(base) {
+        own
+    } else {
+        base.to_string()
+    }
+}
+
+/// Where to read a cache kept beside `base` on the network in use.
+pub fn network_source(base: &str) -> String {
+    source_for(base, network().as_ref())
+}
+
+/// Where to write a cache kept beside `base` on the network in use.
+pub fn network_target(base: &str) -> String {
+    file_for(base, network().as_ref())
+}
+
+fn read(file: &str) -> Option<LastConnection> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let conn: LastConnection = toml::from_str(&text).ok()?;
+    (conn.version <= VERSION).then_some(conn)
+}
+
+fn from_newer_build(file: &str) -> bool {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| toml::from_str::<LastConnection>(&text).ok())
+        .is_some_and(|conn| conn.version > VERSION)
+}
+
+fn write(file: &str, mut conn: LastConnection) {
+    if from_newer_build(file) {
+        log::debug!("[lastconn] {file} is from a newer build, left as it is");
+        return;
+    }
+    conn.version = VERSION;
+    match toml::to_string_pretty(&conn) {
+        Ok(text) => {
+            if let Err(e) = write_atomic(file, &text) {
+                log::debug!("[lastconn] failed to save {file}: {e}");
+            }
+        }
+        Err(e) => log::debug!("[lastconn] failed to encode: {e}"),
+    }
+}
+
 pub fn load(path: &str) -> Option<LastConnection> {
     if crate::config::ephemeral_enabled() {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&text).ok()
+    read(&network_source(path))
 }
 
 pub fn save(path: &str, peer: &str, profile: &str, carrier: &str) {
@@ -112,8 +205,12 @@ pub fn save_masque(path: &str, peer: &str, profile: &str, carrier: &str, sni: &s
     if crate::config::ephemeral_enabled() {
         return;
     }
-    let _ = crate::config::with_file_lock(Path::new(path), || {
-        save_with_rtt_unlocked(path, peer, profile, carrier, None, Some((sni, opener)));
+    let id = network();
+    let file = file_for(path, id.as_ref());
+    let _ = crate::config::with_file_lock(Path::new(&file), || {
+        let source = source_for(path, id.as_ref());
+        let guise = Some((sni, opener));
+        save_with_rtt_unlocked(&source, &file, peer, profile, carrier, None, guise);
     });
 }
 
@@ -121,20 +218,24 @@ pub fn save_with_rtt(path: &str, peer: &str, profile: &str, carrier: &str, rtt_m
     if crate::config::ephemeral_enabled() {
         return;
     }
-    let _ = crate::config::with_file_lock(Path::new(path), || {
-        save_with_rtt_unlocked(path, peer, profile, carrier, rtt_ms, None);
+    let id = network();
+    let file = file_for(path, id.as_ref());
+    let _ = crate::config::with_file_lock(Path::new(&file), || {
+        let source = source_for(path, id.as_ref());
+        save_with_rtt_unlocked(&source, &file, peer, profile, carrier, rtt_ms, None);
     });
 }
 
 fn save_with_rtt_unlocked(
-    path: &str,
+    source: &str,
+    file: &str,
     peer: &str,
     profile: &str,
     carrier: &str,
     rtt_ms: Option<u64>,
     masque_guise: Option<(&str, &str)>,
 ) {
-    let mut conn = load(path).unwrap_or_default();
+    let mut conn = read(source).unwrap_or_default();
     if let Some((sni, opener)) = masque_guise {
         conn.sni = sni.to_string();
         conn.opener = opener.to_string();
@@ -202,27 +303,23 @@ fn save_with_rtt_unlocked(
     conn.carrier = carrier.to_string();
     conn.recent = recent;
 
-    match toml::to_string_pretty(&conn) {
-        Ok(text) => {
-            if let Err(e) = write_atomic(path, &text) {
-                log::debug!("[lastconn] failed to save {path}: {e}");
-            }
-        }
-        Err(e) => log::debug!("[lastconn] failed to encode: {e}"),
-    }
+    write(file, conn);
 }
 
 pub fn record_failure(path: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
     if crate::config::ephemeral_enabled() {
         return;
     }
-    let _ = crate::config::with_file_lock(Path::new(path), || {
-        record_failure_unlocked(path, peer, carrier, cooldown_secs);
+    let id = network();
+    let file = file_for(path, id.as_ref());
+    let _ = crate::config::with_file_lock(Path::new(&file), || {
+        let source = source_for(path, id.as_ref());
+        record_failure_unlocked(&source, &file, peer, carrier, cooldown_secs);
     });
 }
 
-fn record_failure_unlocked(path: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
-    let mut conn = load(path).unwrap_or_default();
+fn record_failure_unlocked(source: &str, file: &str, peer: &str, carrier: &str, cooldown_secs: u64) {
+    let mut conn = read(source).unwrap_or_default();
     let entry = conn.carriers.entry(carrier.to_string()).or_default();
     let now = now_unix();
     if let Some(pos) = entry.records.iter().position(|r| r.addr == peer) {
@@ -244,14 +341,7 @@ fn record_failure_unlocked(path: &str, peer: &str, carrier: &str, cooldown_secs:
         );
         entry.records.truncate(RECENT_CAP);
     }
-    match toml::to_string_pretty(&conn) {
-        Ok(text) => {
-            if let Err(e) = write_atomic(path, &text) {
-                log::debug!("[lastconn] failed to record failure in {path}: {e}");
-            }
-        }
-        Err(e) => log::debug!("[lastconn] failed to encode failure state: {e}"),
-    }
+    write(file, conn);
 }
 
 pub fn peer_for(cached: &LastConnection, carrier: &str) -> String {
@@ -405,6 +495,7 @@ mod tests {
     #[test]
     fn gateways_proved_on_one_carrier_are_not_reused_on_another() {
         let cached = LastConnection {
+            version: VERSION,
             peer: "1.1.1.1:1701".to_string(),
             profile: String::new(),
             carrier: CARRIER_MASQUE_H3.to_string(),
@@ -420,6 +511,7 @@ mod tests {
     #[test]
     fn unparsable_and_repeated_entries_are_dropped() {
         let cached = LastConnection {
+            version: VERSION,
             peer: "not-an-address".to_string(),
             profile: String::new(),
             carrier: String::new(),
@@ -515,6 +607,35 @@ mod tests {
                 .any(|r| r.addr == "10.0.0.99:443" && r.cooldown_until_unix > 0),
             "new failure record must not be truncated away at full capacity"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn each_network_reads_its_own_file_once_one_exists() {
+        let dir = std::env::temp_dir().join(format!("aether-netcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let base = dir.join("aether-lastconn.toml").to_string_lossy().to_string();
+        let home = NetworkId::Named("home".into());
+        let cell = NetworkId::Operator("432-35".into());
+
+        std::fs::write(&base, "peer = \"1.1.1.1:443\"\n").expect("write");
+        assert_eq!(source_for(&base, Some(&home)), base);
+
+        write(&file_for(&base, Some(&home)), LastConnection::default());
+        assert_eq!(source_for(&base, Some(&home)), file_for(&base, Some(&home)));
+        assert!(read(&source_for(&base, Some(&cell))).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_from_a_newer_build_is_left_alone() {
+        let path = scratch("newer");
+        let newer = format!("version = {}\npeer = \"1.1.1.1:443\"\n", VERSION + 1);
+        std::fs::write(&path, &newer).expect("write");
+        assert!(load(&path).is_none());
+        save(&path, "1.0.0.1:443", "gfw", CARRIER_MASQUE_H3);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), newer);
         let _ = std::fs::remove_file(&path);
     }
 }

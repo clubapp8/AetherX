@@ -1262,6 +1262,20 @@ fn upstream_url() -> Option<String> {
 
 /// Psiphon with no tunnel underneath it, reached on `listener`, which the core holds on `listen`
 /// from its start, as it does Psiphon's http proxy; Psiphon listens behind them.
+/// Whether a core of its own connects, for --auto to know before it hands over the SOCKS
+/// port. The core is stopped again on return.
+pub(crate) async fn can_start(state: &Path) -> Result<()> {
+    start(
+        state,
+        BEHIND_HELD,
+        None,
+        upstream_url(),
+        Placement::BehindHeld,
+    )
+    .await
+    .map(drop)
+}
+
 pub async fn run_only(
     listener: tokio::net::TcpListener,
     listen: SocketAddr,

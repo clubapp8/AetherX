@@ -961,6 +961,8 @@ wg_peer_public_key = \"AAAA\"
             frag_mode: "off".into(),
             noize_profile: "off".into(),
             rtt_ms: 80,
+            ech: false,
+            opener: String::new(),
         };
         crate::auto_transport::save_profile(strategy_path.to_str().unwrap(), &prof);
         assert!(crate::auto_transport::load_profile(strategy_path.to_str().unwrap()).is_none());

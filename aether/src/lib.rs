@@ -1,6 +1,7 @@
 pub mod account;
 pub mod aethernoize;
 pub mod api;
+mod auto_fallback;
 pub mod auto_transport;
 pub mod bridges;
 pub mod carrier;
@@ -27,6 +28,8 @@ pub mod masque;
 pub mod masque_h2;
 mod modes;
 pub mod nat64;
+pub mod netid;
+mod netwatch;
 pub mod netstack;
 pub mod noize;
 pub mod oob_quic;
@@ -227,6 +230,10 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     }
     if let Some(task) = stats::spawn_reporter() {
         reporter.push(task);
+    }
+    // A host app reports network changes itself; the command line has to look.
+    if crate::context::current().is_none() {
+        reporter.push(netwatch::spawn());
     }
 
     install_netstack_panic_guard();
@@ -435,6 +442,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
                         listeners,
                         lastconn_path,
                         ip_auto_v6,
+                        base_config.clone(),
                     ))
                     .await;
                 }

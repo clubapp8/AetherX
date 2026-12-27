@@ -153,8 +153,13 @@ Protocol:
                            carrier for both hops (HTTP/3 in HTTP/3, or --h2 for
                            HTTP/2 in HTTP/2)
   --protocol <name>        masque | wg | gool | mim
+  --network-id <id>        name the network in use: the operator's MCC and MNC (43235)
+                           or any short name. Without it the gateway tells them apart
   --auto                   probe IPv6/IPv4 and MASQUE transport variants automatically,
                            caching the working selection per identity
+                           If no MASQUE variant answers, WireGuard and then Psiphon
+                           (when its core is present) are tried, unless --masque,
+                           --h2, --h3, --peer or an upstream was given
 
 Classic gool (WARP-in-WARP) endpoints:
   Naming any of these selects the classic gool. Both hops are found by the
@@ -290,6 +295,8 @@ TLS:
   --masque-sni-file <path> load one or more MASQUE SNI entries (domain, none, auto,
                            or *.domain) from a newline- or comma-separated file;
                            # starts a comment
+                           Without this flag and --masque-sni, aether-sni.txt beside
+                           the identity config is loaded if it exists.
   --tls-verify             hold the certificate of the MASQUE gateway to the
                            pins aether carries, and check the WARP API's and
                            the DoH lookup's against the system's roots (on by
@@ -636,6 +643,7 @@ Environment variables:
   AETHER_WG_PEER                   --wg-peer
   AETHER_QUIC_OOO_INIT             1 for --quic-ooo-init
   AETHER_PROTOCOL                  --protocol: masque, wg, gool or mim
+  AETHER_NETWORK_ID                --network-id
   AETHER_AUTO                      1 for --auto (automatic MASQUE transport selection)
   AETHER_GOOL_INNER                --gool-peer
   AETHER_NAT64                     --nat64
@@ -986,6 +994,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
             "--handshake-via" => set("AETHER_HANDSHAKE_VIA", next_value!()),
             "--opener" => set("AETHER_OPENER", next_value!()),
+            "--network-id" => set("AETHER_NETWORK_ID", next_value!()),
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--quic-primer" => set("AETHER_QUIC_PRIMER", next_value!()),
             "--quic-cc" => set("AETHER_QUIC_CC", next_value!()),
