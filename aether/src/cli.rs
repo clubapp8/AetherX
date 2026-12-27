@@ -187,7 +187,7 @@ MASQUE-in-MASQUE endpoints:
                            left in the environment
 
 Scan mode:
-  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad
+  --scan <mode>            turbo | balanced | thorough | verified | stealth | ironclad | smart
   --turbo                  stop at the first candidate that answers
   --balanced               default: collect a few, keep the fastest
   --thorough               sweep whole ranges, for when everything looks blocked

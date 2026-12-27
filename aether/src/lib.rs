@@ -2,6 +2,7 @@ pub mod account;
 pub mod aethernoize;
 pub mod api;
 mod auto_fallback;
+mod backoff;
 pub mod auto_transport;
 pub mod bridges;
 pub mod carrier;

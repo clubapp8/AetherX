@@ -401,6 +401,7 @@ pub(crate) async fn run_masque(
     let mut last_good_peer: Option<SocketAddr> = None;
     let mut strikes = GatewayStrikes::default();
     let mut port_override: Option<SocketAddr> = None;
+    let mut scan_backoff = crate::backoff::Backoff::default();
 
     loop {
         let wire_sni = active_sni.render();
@@ -483,12 +484,15 @@ pub(crate) async fn run_masque(
                     None => {
                         let now = Instant::now();
                         let want_peers = (crate::h2_pool::configured_pool_size() * 2).clamp(4, 8);
+                        // The scan is a future kept past this statement, so these need a name.
+                        let left_out = strikes.left_out(now);
+                        let left_out_ports = strikes.left_out_ports(now);
                         let scan = hunt_masque_peers_avoiding_ports(
                             &identity,
-                            &mode_str,
+                            scan_backoff.scan_mode(&mode_str),
                             ip,
-                            &strikes.left_out(now),
-                            &strikes.left_out_ports(now),
+                            &left_out,
+                            &left_out_ports,
                             want_peers,
                         );
                         let Some(found) = crate::context::unless_network_changes(scan).await else {
@@ -498,6 +502,7 @@ pub(crate) async fn run_masque(
                         match found
                         {
                             Ok(picked) => {
+                                scan_backoff.reset();
                                 let profile = noize_profile();
                                 let carrier = masque_carrier();
                                 // Seed secondary verified edges first so primary stays at ring head.
@@ -538,7 +543,8 @@ pub(crate) async fn run_masque(
                                         active_sni = next;
                                     }
                                 }
-                                crate::context::sleep_unless_network_changes(masque_reconnect_delay()).await;
+                                let wait = scan_backoff.next(masque_reconnect_delay());
+                                crate::context::sleep_unless_network_changes(wait).await;
                                 continue;
                             }
                         }

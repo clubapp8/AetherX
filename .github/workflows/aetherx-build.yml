@@ -57,7 +57,7 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp LICENSE aetherx/tests/test.* dist/
+          cp LICENSE aether/include/aether.h aetherx/tests/test.* dist/
           for f in aether aether.exe aether.dll libaether.so libaether.dylib; do
             if [ -f "aether/target/release/$f" ]; then cp "aether/target/release/$f" dist/; fi
           done
@@ -113,9 +113,9 @@ jobs:
           upper=$(echo "$under" | tr '[:lower:]' '[:upper:]')
           export "BORING_BSSL_RUST_CPPLIB_${under}=static:-bundle=c++"
           export "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
-          cargo ndk -t ${{ matrix.abi }} --platform 29 build --release --locked --bin aether --lib
+          cargo ndk -t ${{ matrix.abi }} --platform 26 build --release --locked --bin aether --lib
       - name: Upload to the release
         run: |
           file="aetherx-android-${{ matrix.abi }}.tar.gz"
-          tar -czf "$file" LICENSE -C "aether/target/${{ matrix.target }}/release" aether libaether.so
+          tar -czf "$file" LICENSE -C "aether/target/${{ matrix.target }}/release" aether libaether.so -C "$GITHUB_WORKSPACE/aether/include" aether.h
           gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber

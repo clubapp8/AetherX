@@ -503,6 +503,7 @@ pub(crate) async fn run_wireguard(
     };
 
     let mut last_good: Option<(SocketAddr, aethernoize::AetherNoizeConfig, String)> = None;
+    let mut scan_backoff = crate::backoff::Backoff::default();
     let mut consecutive_fails_on_peer: u32 = 0;
     let mut endpoint_cooldowns: HashMap<SocketAddr, Instant> = HashMap::new();
     let mut profile_strikes = ProfileStrikes::default();
@@ -625,20 +626,25 @@ pub(crate) async fn run_wireguard(
                     } else {
                         let excluded: HashSet<SocketAddr> =
                             endpoint_cooldowns.keys().copied().collect();
-                        let scan = hunt_wg_peer(&identity, &ordered_candidates, &mode_str, ip, &excluded);
+                        let depth = scan_backoff.scan_mode(&mode_str);
+                        let scan = hunt_wg_peer(&identity, &ordered_candidates, depth, ip, &excluded);
                         let Some(found) = crate::context::unless_network_changes(scan).await else {
                             log::info!("[*] network changed during the scan; starting over");
                             continue;
                         };
                         match found
                         {
-                            Ok(selected) => selected,
+                            Ok(selected) => {
+                                scan_backoff.reset();
+                                selected
+                            }
                             Err(e) => {
                                 if crate::watchdog::wait_if_network_offline(None).await {
                                     continue;
                                 }
                                 log::warn!("[-] no usable WireGuard endpoint found: {e}; rescanning shortly");
-                                crate::context::sleep_unless_network_changes(wg_reconnect_delay()).await;
+                                let wait = scan_backoff.next(wg_reconnect_delay());
+                                crate::context::sleep_unless_network_changes(wait).await;
                                 continue;
                             }
                         }
