@@ -102,7 +102,7 @@ impl LogConfig {
         let redact = crate::settings::var("AETHER_LOG_REDACT")
             .ok()
             .and_then(|v| RedactMode::parse(&v))
-            .unwrap_or(RedactMode::Off);
+            .unwrap_or(RedactMode::Safe);
 
         let file = crate::settings::var("AETHER_LOG_FILE")
             .ok()
@@ -233,7 +233,7 @@ pub fn format_for_callback(target: &str, raw: &str) -> String {
     let mode = crate::settings::var("AETHER_LOG_REDACT")
         .ok()
         .and_then(|v| RedactMode::parse(&v))
-        .unwrap_or(RedactMode::Off);
+        .unwrap_or(RedactMode::Safe);
     let sanitized = sanitize_message(raw, MAX_MSG_BYTES);
     redact_message(&sanitized, target, mode)
 }

@@ -41,6 +41,8 @@ COPY --from=builder /usr/src/app/aether/pt /usr/local/bin/pt
 COPY --from=builder --chown=65532:65532 /data /data
 
 ENV AETHER_SOCKS=0.0.0.0:1819
+# Inside a container the proxy has to listen on every address; publish the port on 127.0.0.1.
+ENV AETHER_ALLOW_OPEN_PROXY=1
 ENV AETHER_CONFIG_DIR=/data
 ENV AETHER_CONFIG=/data/aether.toml
 ENV AETHER_API_LISTEN=127.0.0.1:9090

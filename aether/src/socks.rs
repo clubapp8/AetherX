@@ -201,6 +201,14 @@ pub(crate) fn proxy_connect_succeeded(head: &[u8]) -> Option<bool> {
     Some((200..300).contains(&status))
 }
 
+/// Whether a proxy on `listen` would let other machines in with no password, without
+/// `--allow-open-proxy` saying that is meant.
+pub(crate) fn refuses_open_listener(listen: SocketAddr) -> bool {
+    !listen.ip().to_canonical().is_loopback()
+        && crate::settings::var("AETHER_PROXY_AUTH").map_or(true, |v| v.trim().is_empty())
+        && !crate::settings::flag("AETHER_ALLOW_OPEN_PROXY")
+}
+
 pub(crate) fn warn_if_world_reachable(kind: &str, listen: SocketAddr) {
     if listen.ip().is_loopback() {
         return;
@@ -5941,6 +5949,25 @@ mod sniff_route_tests {
 
         server.abort();
         drop(to_stack);
+        crate::settings::remove("AETHER_PROXY_AUTH");
+    }
+}
+
+#[cfg(test)]
+mod open_listener_tests {
+    use super::refuses_open_listener;
+
+    #[test]
+    fn only_loopback_listens_without_a_password() {
+        crate::settings::remove("AETHER_PROXY_AUTH");
+        crate::settings::remove("AETHER_ALLOW_OPEN_PROXY");
+        for open in ["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            assert!(!refuses_open_listener(open.parse().unwrap()), "{open}");
+        }
+        let lan: std::net::SocketAddr = "0.0.0.0:1".parse().unwrap();
+        assert!(refuses_open_listener(lan));
+        crate::settings::set("AETHER_PROXY_AUTH", "a:b");
+        assert!(!refuses_open_listener(lan));
         crate::settings::remove("AETHER_PROXY_AUTH");
     }
 }

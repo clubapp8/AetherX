@@ -3594,8 +3594,10 @@ impl RouteBackend for WindowsRouteBackend {
         iphlpapi_native::configure_interface(self.luid, mtu, ipv4, ipv6)
     }
 
-    fn install_default_split_routes(&self, _name: &str, has_v6: bool) -> Result<()> {
-        iphlpapi_native::install_split_routes(self.luid, self.if_index, has_v6)
+    fn install_default_split_routes(&self, name: &str, has_v6: bool) -> Result<()> {
+        iphlpapi_native::install_split_routes(self.luid, self.if_index, has_v6)?;
+        set_adapter_dns(name, has_v6);
+        Ok(())
     }
 
     fn remove_default_split_routes(&self, _name: &str, has_v6: bool) {
@@ -3847,8 +3849,94 @@ pub fn spawn_net_monitor_for(
     (rx, task.abort_handle())
 }
 
+/// The `netsh` calls that give the TUN adapter its DNS servers. Without any, Windows keeps
+/// asking the physical adapter's resolver, often the router, which the split routes never
+/// capture. The setting goes away with the adapter, so a crash leaves nothing to undo.
+#[cfg(any(windows, test))]
+fn adapter_dns_commands(name: &str, servers: &[IpAddr], has_v6: bool) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    for (family, v6) in [("ipv4", false), ("ipv6", true)] {
+        if v6 && !has_v6 {
+            continue;
+        }
+        let of_family = servers.iter().filter(|ip| ip.is_ipv6() == v6);
+        for (index, ip) in of_family.enumerate() {
+            let mut args = vec![
+                "interface".to_string(),
+                family.to_string(),
+                if index == 0 { "set" } else { "add" }.to_string(),
+                "dnsservers".to_string(),
+                format!("name={name}"),
+                format!("address={ip}"),
+                "validate=no".to_string(),
+            ];
+            if index == 0 {
+                args.push("source=static".to_string());
+                args.push("register=none".to_string());
+            } else {
+                args.push(format!("index={}", index + 1));
+            }
+            commands.push(args);
+        }
+    }
+    commands
+}
+
+/// The addresses of `--dns` that an adapter can be given, or Cloudflare's when none can.
+#[cfg(any(windows, test))]
+fn adapter_dns_servers() -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for upstream in crate::resolver::ResolverSpec::configured_list() {
+        if let Some(addr) = upstream.udp_addr() {
+            let ip = addr.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() && !servers.contains(&ip) {
+                servers.push(ip);
+            }
+        }
+    }
+    if servers.is_empty() {
+        servers.push(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+    servers
+}
+
+/// A failure is only a warning: the tunnel still works, DNS may just leak.
+#[cfg(windows)]
+fn set_adapter_dns(name: &str, has_v6: bool) {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let netsh = std::path::Path::new(&root)
+        .join("System32")
+        .join("netsh.exe");
+    for args in adapter_dns_commands(name, &adapter_dns_servers(), has_v6) {
+        let done = std::process::Command::new(&netsh)
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !done.is_ok_and(|status| status.success()) {
+            log::warn!("[!] tun: could not set the adapter's DNS server; DNS may leak");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_adapter_gets_dns_for_the_families_it_carries() {
+        let servers: Vec<std::net::IpAddr> = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        let v4 = super::adapter_dns_commands("aether0", &servers, false);
+        assert_eq!(v4.len(), 2);
+        assert_eq!(v4[0][2], "set");
+        assert!(v4[1].contains(&"index=2".to_string()));
+        let both = super::adapter_dns_commands("aether0", &servers, true);
+        assert_eq!(both.len(), 3);
+        assert_eq!(both[2][1], "ipv6");
+        assert!(!super::adapter_dns_servers().is_empty());
+    }
+
     use super::*;
 
     fn rfc1071_checksum(data: &[u8]) -> u16 {

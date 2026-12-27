@@ -278,6 +278,16 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         )),
     };
 
+    let http = crate::settings::var("AETHER_HTTP_PROXY")
+        .ok()
+        .and_then(|value| value.trim().parse::<SocketAddr>().ok());
+    if let Some(open) = std::iter::once(listen)
+        .chain(http)
+        .find(|&addr| socks::refuses_open_listener(addr))
+    {
+        return Err(AetherError::from(crate::cli::CliError::OpenProxy(open)));
+    }
+
     let (core_end, core_ended) = tokio::sync::mpsc::unbounded_channel::<AetherError>();
     let listeners = Listeners::bind(listen, core_end.clone()).await?;
 

@@ -92,6 +92,47 @@ impl Policy {
     }
 }
 
+/// `--prefer-country`: the countries to try first, best first. Unlike `--exit-loc` it
+/// never refuses a tunnel; it only orders the routes that can change the exit country.
+pub fn preferred() -> Vec<String> {
+    parse_preferred(&crate::settings::var("AETHER_PREFER_COUNTRY").unwrap_or_default())
+}
+
+fn parse_preferred(raw: &str) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    for code in raw.split(',').map(|c| c.trim().to_ascii_uppercase()) {
+        if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) && !codes.contains(&code)
+        {
+            codes.push(code);
+        }
+    }
+    codes
+}
+
+/// Stable: items in the same country, or in none that is preferred, keep their order.
+pub(crate) fn sort_by_preference<T>(
+    items: &mut [T],
+    preferred: &[String],
+    country: impl Fn(&T) -> Option<&str>,
+) {
+    items.sort_by_key(|item| {
+        country(item)
+            .and_then(|code| preferred.iter().position(|want| want.eq_ignore_ascii_case(code)))
+            .unwrap_or(preferred.len())
+    });
+}
+
+fn note_preference(country: Option<&str>) {
+    let preferred = preferred();
+    let Some(country) = country else { return };
+    if !preferred.is_empty() && !preferred.iter().any(|want| want == country) {
+        log::info!(
+            "[*] exit is {country}, not a preferred country ({}); keeping this tunnel",
+            preferred.join(", ")
+        );
+    }
+}
+
 fn interval_from_env() -> Duration {
     let secs = crate::settings::var("AETHER_EXIT_LOC_SECS")
         .ok()
@@ -169,6 +210,7 @@ pub async fn report(stack: &StackHandle, what: &str) -> Option<Exit> {
             let exit = parse_exit(&body, rtt);
             crate::context::set_exit_colo(exit.colo.clone());
             log::info!("[+] {what} exit: {}", exit.describe());
+            note_preference(exit.country.as_deref());
             Some(exit)
         }
         Err(e) => {
@@ -199,6 +241,7 @@ pub async fn report_through_socks(proxy: SocketAddr, what: &str) -> Option<Exit>
     let exit = parse_exit(&body, started.elapsed());
     crate::context::set_exit_colo(exit.colo.clone());
     log::info!("[+] {what} exit: {}", exit.describe());
+    note_preference(exit.country.as_deref());
     Some(exit)
 }
 
@@ -514,6 +557,21 @@ mod tests {
         assert!(Policy::parse("off").is_none());
         assert!(Policy::parse("!").is_none());
         assert!(Policy::parse("germany").is_none());
+    }
+
+    #[test]
+    fn preferred_countries_go_first_and_nothing_is_dropped() {
+        let preferred = parse_preferred(" fi, de,germany,FI ");
+        assert_eq!(preferred, ["FI", "DE"]);
+        let mut items = [Some("NL"), Some("DE"), None, Some("FI"), Some("GB")];
+        sort_by_preference(&mut items, &preferred, |c| *c);
+        assert_eq!(
+            items,
+            [Some("FI"), Some("DE"), Some("NL"), None, Some("GB")]
+        );
+        let before = items;
+        sort_by_preference(&mut items, &[], |c| *c);
+        assert_eq!(items, before);
     }
 
     #[test]

@@ -778,6 +778,7 @@ async fn nat64_route(cfg: &TunnelConfig, prefixes: &[crate::nat64::Prefix]) -> R
         return Err(HandoffError::Ipv6Peer(cfg.peer).into());
     };
     let mut prefixes = prefixes.to_vec();
+    crate::nat64::prefer(&mut prefixes);
     if let Some(policy) = crate::exitloc::Policy::from_env() {
         prefixes.retain(|prefix| prefix.country().is_none_or(|code| policy.accepts(code)));
         if prefixes.is_empty() {
@@ -843,6 +844,7 @@ async fn open_bootstrap_nat64_udp(
         return Err(HandoffError::Ipv6Peer(cfg.peer).into());
     };
     let mut prefixes = prefixes.to_vec();
+    crate::nat64::prefer(&mut prefixes);
     if let Some(policy) = crate::exitloc::Policy::from_env() {
         prefixes.retain(|prefix| prefix.country().is_none_or(|code| policy.accepts(code)));
         if prefixes.is_empty() {

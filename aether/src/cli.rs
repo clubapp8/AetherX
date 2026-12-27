@@ -33,6 +33,8 @@ pub enum CliError {
     UnknownFragmentMode(String),
     #[error("--log-format takes text or json, not '{0}'")]
     UnknownLogFormat(String),
+    #[error("a proxy on {0} would be open to other machines; bind it to 127.0.0.1, add --proxy-auth, or pass --allow-open-proxy")]
+    OpenProxy(std::net::SocketAddr),
     #[error("--log-redact takes off, safe, or strict, not '{0}'")]
     UnknownLogRedact(String),
     #[error("--log-max-mb expects an integer in 1..=1024, not '{0}'")]
@@ -67,6 +69,8 @@ Connection:
   --bind <addr>            local SOCKS5 listen address (default 127.0.0.1:1819)
   --http-proxy <addr>      also expose an HTTP CONNECT proxy on this address
                            (off by default, e.g. 127.0.0.1:1820)
+  --allow-open-proxy       let the SOCKS5/HTTP proxy listen beyond this machine with
+                           no password (refused otherwise)
   --proxy-auth <user:pass> require SOCKS5 RFC 1929 / HTTP Basic proxy authentication
   --proxy-auth-file <path> read --proxy-auth credentials from a 0600 file (avoids argv leak)
   --allow-from <cidrs>     allow proxy clients only from these IPs/CIDRs
@@ -106,6 +110,11 @@ Connection:
                            only those. Off unless you pass this flag: without it
                            nothing is looked up and no tunnel is refused
   --exit-loc-secs <n>      how often to recheck the exit country (default 60)
+  --prefer-country <list>  try these countries first, e.g. DE,FI. A preference, not a
+                           rule: nothing is refused. It orders the NAT64 gateways and
+                           tries psiphon in the first two (45s each) before any.
+                           A plain MASQUE or WireGuard exit follows the address you
+                           connect from. --exit-loc and --psiphon-region still apply
   --stats                  log how much has gone up and down and how long the
                            tunnel has been up (off by default)
   --control stdio          take JSON commands on stdin, report events on stdout
@@ -566,7 +575,7 @@ Advanced:
   --log-file <path>        also write logs to a size-rotated file (ignored under --ephemeral)
   --log-max-mb <1..1024>   rotate --log-file after this many MiB (default 10)
   --log-max-files <0..50>  number of rotated log files to retain (default 5)
-  --log-redact <mode>      off (secrets only, default) | safe (mask device/IPv6/exit) | strict (+destinations)
+  --log-redact <mode>      off (secrets only) | safe (default: mask device/IPv6/exit) | strict (+destinations)
   --verbose                shortcut for --log-level debug (RUST_LOG overrides both)
   --profile-file <path>    load a declarative TOML or JSON settings profile before startup
   --data-dir <dir>         base directory for identity/state files (anchor for relative paths)
@@ -603,6 +612,7 @@ Environment variables:
   AETHER_API_TOKEN                 --api-token
   AETHER_EXIT_LOC                  --exit-loc
   AETHER_EXIT_LOC_SECS             --exit-loc-secs
+  AETHER_PREFER_COUNTRY            --prefer-country
   AETHER_TOR                       chain for --tor, reverse, or only
   AETHER_TOR_BRIDGES               --tor-bridge, several separated by ;
                                    auto for --tor-bridges, off for --no-tor-bridges
@@ -774,6 +784,7 @@ Environment variables:
                                    wait for a free slot (default by resources,
                                    512 to 8192)
   AETHER_PROXY_AUTH                --proxy-auth (user:pass)
+  AETHER_ALLOW_OPEN_PROXY          --allow-open-proxy
   AETHER_ALLOW_FROM                --allow-from (comma-separated IPs/CIDRs)
   AETHER_UDP_IDLE_SECS             --udp-idle-secs (default 120)
   AETHER_HALF_CLOSE_SECS           how long a connection the client has finished
@@ -859,6 +870,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--bind" => set("AETHER_SOCKS", next_value!()),
             "--http-proxy" => set("AETHER_HTTP_PROXY", next_value!()),
             "--proxy-auth" => set("AETHER_PROXY_AUTH", next_value!()),
+            "--allow-open-proxy" => set("AETHER_ALLOW_OPEN_PROXY", "1"),
             "--proxy-auth-file" => {
                 let path = next_value!();
                 let secret = crate::config::read_secret_file(path, "--proxy-auth-file")?;
@@ -918,6 +930,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--egress-iface" => set("AETHER_EGRESS_IFACE", next_value!()),
             "--exit-loc" => set("AETHER_EXIT_LOC", next_value!()),
             "--exit-loc-secs" => set("AETHER_EXIT_LOC_SECS", next_value!()),
+            "--prefer-country" => set("AETHER_PREFER_COUNTRY", next_value!()),
             "--control" => set("AETHER_CONTROL", next_value!()),
             "--stats" => set("AETHER_STATS", "1"),
             "--stats-secs" => set("AETHER_STATS_SECS", next_value!()),

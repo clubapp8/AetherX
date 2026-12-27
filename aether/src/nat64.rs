@@ -211,7 +211,14 @@ fn parse_prefix(text: &str) -> Option<Ipv6Addr> {
 }
 
 pub fn prefixes(setting: &Setting, policy: Option<&Policy>, seed: &str) -> Vec<Prefix> {
-    order(setting, policy, spread(seed), last_good())
+    let mut prefixes = order(setting, policy, spread(seed), last_good());
+    prefer(&mut prefixes);
+    prefixes
+}
+
+/// Puts the `--prefer-country` gateways first. The others stay, as the fallback.
+pub(crate) fn prefer(prefixes: &mut [Prefix]) {
+    crate::exitloc::sort_by_preference(prefixes, &crate::exitloc::preferred(), |p| p.country());
 }
 
 pub fn remember(prefix: &Prefix) {

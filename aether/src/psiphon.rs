@@ -994,7 +994,39 @@ pub async fn start(
     upstream: Option<String>,
     placement: Placement,
 ) -> Result<Running> {
+    let policy = crate::exitloc::Policy::from_env();
+    for code in preferred_regions(region(), crate::exitloc::preferred(), policy.as_ref()) {
+        log::info!("[*] psiphon: trying the preferred country {code} first");
+        let attempt = start_in(state, socks, http, upstream.clone(), placement, Some(&code));
+        match tokio::time::timeout(PREFERRED_REGION_LIMIT, attempt).await {
+            Ok(Ok(running)) => return Ok(running),
+            Ok(Err(e)) => log::warn!("[-] psiphon did not start in {code}: {e}"),
+            Err(_) => log::warn!("[-] psiphon did not connect in {code} in time"),
+        }
+        // The stopped program needs a moment to let go of its port and data store.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     start_in(state, socks, http, upstream, placement, None).await
+}
+
+const PREFERRED_REGION_LIMIT: Duration = Duration::from_secs(45);
+const PREFERRED_REGION_TRIES: usize = 2;
+
+/// The `--prefer-country` regions worth a try of their own: none when `--psiphon-region`
+/// names one, and none that `--exit-loc` would refuse.
+fn preferred_regions(
+    named: Option<String>,
+    preferred: Vec<String>,
+    policy: Option<&crate::exitloc::Policy>,
+) -> Vec<String> {
+    if named.is_some() {
+        return Vec::new();
+    }
+    preferred
+        .into_iter()
+        .filter(|code| policy.is_none_or(|policy| policy.accepts(code)))
+        .take(PREFERRED_REGION_TRIES)
+        .collect()
 }
 
 pub(crate) async fn start_for_region(
@@ -1569,6 +1601,16 @@ mod tests {
         assert_eq!(state_dir("/tmp/id"), PathBuf::from("/var/psi"));
 
         clear();
+    }
+
+    #[test]
+    fn preferred_regions_yield_to_a_named_one_and_to_the_exit_policy() {
+        let list = || ["IR", "DE", "FI", "NL"].map(String::from).to_vec();
+        let deny = crate::exitloc::Policy::parse("!IR").unwrap();
+        assert_eq!(preferred_regions(None, list(), Some(&deny)), ["DE", "FI"]);
+        assert_eq!(preferred_regions(None, list(), None), ["IR", "DE"]);
+        assert!(preferred_regions(Some("US".into()), list(), None).is_empty());
+        assert!(preferred_regions(None, Vec::new(), None).is_empty());
     }
 
     #[test]
