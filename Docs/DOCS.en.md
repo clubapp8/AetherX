@@ -902,3 +902,18 @@ Every flag has an equivalent variable. Flags win when both are set.
 ## Diagnostics & Recovery
 
 Run `aether doctor` (or `aether doctor --json`) for a fast read-only check of system limits, local IPv4/IPv6 egress, bind port availability, direct Cloudflare PoP and clock skew, captive portals, TCP/UDP reachability, and stale TUN journals. Add `--nat64` (e.g. `aether doctor --nat64 [--upstream socks5://127.0.0.1:1080] [--json]`) to probe built-in NAT64 gateways for TCP/443 reachability, `/cdn-cgi/trace` `colo`/`loc`, and PoP alignment with the direct path (`pop_matches_direct`). If a TUN process was hard-killed, run `aether --cleanup` to clear leftover routes.
+
+On Windows, `--tun --tun-strict-dns` adds a catch-all NRPT rule that sends Windows DNS Client queries to the `--dns` servers. It is off by default and not yet tested on Windows. Programs that send their own DNS packets are not covered. The rule survives a reboot: if Aether was hard-killed, run `aether --cleanup` as Administrator.
+
+`--tun --tun-kill-switch --egress-iface <nic>` (or `--mark` on Linux) keeps the TUN routes while reconnecting, so traffic is dropped instead of going direct. It only covers the gap between tunnels: not the time before the first connection, after exit or a crash, or IPv6 that the TUN does not route. Off by default and not tested on a real device.
+
+## Sharing the proxy, country preference and log redaction
+
+- A SOCKS5 or HTTP proxy on anything but loopback needs `--proxy-auth user:pass`, for example
+  `aether --bind 0.0.0.0:1819 --proxy-auth user:strongpass`. To share it with no password on
+  purpose, pass `--allow-open-proxy` instead.
+- `--prefer-country DE,FI` tries the NAT64 gateways of those countries first, and psiphon in the
+  first two before any. It refuses nothing; a plain MASQUE or WireGuard exit follows your own
+  address.
+- `--log-redact` is `safe` by default. `off` keeps only secrets hidden, `strict` also hides
+  destinations.

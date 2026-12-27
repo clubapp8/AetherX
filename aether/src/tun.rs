@@ -32,6 +32,8 @@ pub struct TunConfig {
     pub ipv6_disabled: bool,
     pub block_ipv6: bool,
     pub no_route: bool,
+    /// Keep the split routes while no tunnel is up, so traffic is dropped instead of going direct.
+    pub kill_switch: bool,
     pub bypass_private: bool,
     pub wintun_dll: Option<String>,
     pub tun_fd: Option<i32>,
@@ -48,6 +50,7 @@ impl Default for TunConfig {
             ipv6_disabled: false,
             block_ipv6: false,
             no_route: false,
+            kill_switch: false,
             bypass_private: false,
             wintun_dll: None,
             tun_fd: None,
@@ -108,6 +111,7 @@ impl TunConfig {
         let ipv6 = if ipv6_disabled { None } else { raw_ipv6 };
         let block_ipv6 = crate::settings::flag("AETHER_TUN_BLOCK_IPV6");
         let no_route = crate::settings::flag("AETHER_TUN_NO_ROUTE") || tun_fd.is_some();
+        let kill_switch = crate::settings::flag("AETHER_TUN_KILL_SWITCH");
         let bypass_private = crate::settings::flag("AETHER_TUN_BYPASS_PRIVATE");
         let wintun_dll = crate::settings::var("AETHER_WINTUN_DLL")
             .ok()
@@ -123,6 +127,7 @@ impl TunConfig {
             ipv6_disabled,
             block_ipv6,
             no_route,
+            kill_switch,
             bypass_private,
             wintun_dll,
             tun_fd,
@@ -1004,6 +1009,7 @@ fn apply_journal_route_cleanup(journal: &TunJournal) {
         if let Some(ref entry) = bypass {
             iphlpapi_native::remove_peer_bypass_entry(entry);
         }
+        remove_strict_dns();
     }
     #[cfg(target_os = "linux")]
     {
@@ -1037,6 +1043,11 @@ fn apply_journal_route_cleanup(journal: &TunJournal) {
 pub fn cleanup_stale_journal(force: bool) -> Result<bool> {
     let path = tun_journal_path();
     let Some(journal) = read_tun_journal_from(&path).map_err(AetherError::Io)? else {
+        // The rule outlives a reboot and may exist without a journal.
+        #[cfg(windows)]
+        if force {
+            remove_strict_dns();
+        }
         return Ok(false);
     };
     if !force && journal.pid != std::process::id() && pid_is_alive(journal.pid) {
@@ -1135,6 +1146,7 @@ pub struct RouteGuard {
     name: String,
     has_v6: bool,
     no_route: bool,
+    kill_switch: bool,
     split_installed: bool,
     active_owner: Option<u64>,
     peer_bypass: Option<PeerBypassEntry>,
@@ -1147,6 +1159,12 @@ impl RouteGuard {
         actual_name: &str,
         backend: Box<dyn RouteBackend>,
     ) -> Result<Self> {
+        // With the routes kept up, a reconnect only gets out if Aether's own sockets skip the TUN.
+        if cfg.kill_switch && !egress_loop_guard_active() {
+            return Err(AetherError::Other(
+                "--tun-kill-switch needs --egress-iface or --mark".to_string(),
+            ));
+        }
         if !cfg.no_route && backend.persists_journal() {
             let _ = cleanup_stale_journal(false);
         }
@@ -1156,6 +1174,7 @@ impl RouteGuard {
             name: actual_name.to_string(),
             has_v6: cfg.ipv6.is_some(),
             no_route: cfg.no_route,
+            kill_switch: cfg.kill_switch,
             split_installed: false,
             active_owner: None,
             peer_bypass: None,
@@ -1165,6 +1184,11 @@ impl RouteGuard {
 
     pub fn activate(&mut self, owner_id: u64, peer: IpAddr) -> Result<()> {
         if self.no_route {
+            self.active_owner = Some(owner_id);
+            return Ok(());
+        }
+        // Kept routes stay as they are: removing them, even briefly, would let traffic out.
+        if self.kill_switch && self.split_installed {
             self.active_owner = Some(owner_id);
             return Ok(());
         }
@@ -1213,6 +1237,10 @@ impl RouteGuard {
 
     pub fn deactivate_if_owner(&mut self, owner_id: u64) {
         if self.active_owner == Some(owner_id) {
+            if self.kill_switch && self.split_installed {
+                self.active_owner = None;
+                return;
+            }
             self.deactivate_all();
         }
     }
@@ -3597,11 +3625,17 @@ impl RouteBackend for WindowsRouteBackend {
     fn install_default_split_routes(&self, name: &str, has_v6: bool) -> Result<()> {
         iphlpapi_native::install_split_routes(self.luid, self.if_index, has_v6)?;
         set_adapter_dns(name, has_v6);
+        if crate::settings::flag("AETHER_TUN_STRICT_DNS") {
+            set_strict_dns(has_v6);
+        }
         Ok(())
     }
 
     fn remove_default_split_routes(&self, _name: &str, has_v6: bool) {
         iphlpapi_native::remove_split_routes_by_index(self.if_index, has_v6);
+        if crate::settings::flag("AETHER_TUN_STRICT_DNS") {
+            remove_strict_dns();
+        }
     }
 
     fn install_peer_bypass(&self, peer: IpAddr) -> Result<Option<PeerBypassEntry>> {
@@ -3919,8 +3953,85 @@ fn set_adapter_dns(name: &str, has_v6: bool) {
     }
 }
 
+/// Marks the name resolution policy rule as ours, so that only it is ever removed.
+#[cfg(any(windows, test))]
+const STRICT_DNS_COMMENT: &str = "aether-tun-strict-dns";
+
+#[cfg(any(windows, test))]
+fn strict_dns_remove_script() -> String {
+    format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{STRICT_DNS_COMMENT}' }} | \
+         Remove-DnsClientNrptRule -Force"
+    )
+}
+
+/// A catch-all rule sends every Windows DNS Client query to these servers, so it is not asked
+/// of the other adapters' servers. A rule left by an earlier run is replaced.
+#[cfg(any(windows, test))]
+fn strict_dns_add_script(servers: &[IpAddr], has_v6: bool) -> String {
+    let list = servers
+        .iter()
+        .filter(|ip| has_v6 || !ip.is_ipv6())
+        .map(|ip| format!("'{ip}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let list = if list.is_empty() {
+        "'1.1.1.1'".to_string()
+    } else {
+        list
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'; {}; \
+         Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{STRICT_DNS_COMMENT}'",
+        strict_dns_remove_script()
+    )
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str) -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let exe = std::path::Path::new(&root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    std::process::Command::new(exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(windows)]
+fn set_strict_dns(has_v6: bool) {
+    if !run_powershell(&strict_dns_add_script(&adapter_dns_servers(), has_v6)) {
+        log::warn!("[!] tun: could not add the strict DNS rule; DNS may leak");
+    }
+}
+
+#[cfg(windows)]
+fn remove_strict_dns() {
+    if !run_powershell(&strict_dns_remove_script()) {
+        log::warn!("[!] tun: could not remove the strict DNS rule; run `aether --cleanup`");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_strict_dns_rule_is_tagged_and_keeps_to_the_tunnel_families() {
+        let servers: Vec<std::net::IpAddr> = ["1.1.1.1", "2606:4700:4700::1111"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        let v4 = super::strict_dns_add_script(&servers, false);
+        assert!(v4.contains("-NameServers '1.1.1.1' -Comment"));
+        assert!(v4.contains(&super::strict_dns_remove_script()));
+        let both = super::strict_dns_add_script(&servers, true);
+        assert!(both.contains("'1.1.1.1','2606:4700:4700::1111'"));
+    }
+
     #[test]
     fn the_adapter_gets_dns_for_the_families_it_carries() {
         let servers: Vec<std::net::IpAddr> = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111"]
@@ -4425,6 +4536,34 @@ mod tests {
         assert_eq!(state.lock().bypasses_removed.last(), Some(&peer1));
         assert_eq!(state.lock().split_installed.len(), 3);
         assert_eq!(state.lock().split_removed.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_keeps_the_routes_between_tunnels_and_removes_them_on_drop() {
+        let state = Arc::new(Mutex::new(MockRouteState::default()));
+        let cfg = TunConfig {
+            enabled: true,
+            ..TunConfig::default()
+        };
+        let mut guard = RouteGuard::setup(
+            &cfg,
+            "aether0",
+            Box::new(MockRouteBackend {
+                state: Arc::clone(&state),
+            }),
+        )
+        .expect("setup");
+        // Set here rather than through the config, which needs a process-wide egress setting.
+        guard.kill_switch = true;
+
+        let peer: IpAddr = "162.159.198.1".parse().unwrap();
+        guard.activate(1, peer).expect("first tunnel");
+        guard.deactivate_if_owner(1);
+        assert!(state.lock().split_removed.is_empty());
+        guard.activate(2, peer).expect("next tunnel");
+        assert_eq!(state.lock().split_installed.len(), 1);
+        drop(guard);
+        assert_eq!(state.lock().split_removed.len(), 1);
     }
 
     #[tokio::test]

@@ -85,6 +85,8 @@ Connection:
   --tun-block-ipv6         install IPv6 blackhole split routes when --tun runs IPv4-only (prevents leaks)
   --tun-no-route           configure the TUN interface without installing split
                            default routes or a peer bypass route
+  --tun-kill-switch        block traffic while reconnecting; needs --egress-iface or --mark
+  --tun-strict-dns         (Windows) send all system DNS to the --dns servers; see --cleanup
   --tun-bypass-private     drop RFC1918/link-local/multicast/loopback destinations
                            at the TUN boundary (keeps 198.18.0.0/15 Fake-IP)
   --wintun-dll <path>      absolute path to wintun.dll on Windows (default: next
@@ -602,6 +604,8 @@ Environment variables:
   AETHER_TUN_BLOCK_IPV6            --tun-block-ipv6
   AETHER_TUN_NO_ROUTE              --tun-no-route
   AETHER_TUN_BYPASS_PRIVATE        --tun-bypass-private
+  AETHER_TUN_STRICT_DNS            --tun-strict-dns
+  AETHER_TUN_KILL_SWITCH           --tun-kill-switch
   AETHER_WINTUN_DLL                --wintun-dll
   AETHER_UPSTREAM                  --upstream
   AETHER_MARK                      --mark
@@ -885,6 +889,8 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--tun-ipv6" => set("AETHER_TUN_IPV6", next_value!()),
             "--tun-block-ipv6" => set("AETHER_TUN_BLOCK_IPV6", "1"),
             "--tun-no-route" => set("AETHER_TUN_NO_ROUTE", "1"),
+            "--tun-kill-switch" => set("AETHER_TUN_KILL_SWITCH", "1"),
+            "--tun-strict-dns" => set("AETHER_TUN_STRICT_DNS", "1"),
             "--tun-bypass-private" => set("AETHER_TUN_BYPASS_PRIVATE", "1"),
             "--wintun-dll" => set("AETHER_WINTUN_DLL", next_value!()),
             "--cleanup" => {

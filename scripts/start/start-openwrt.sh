@@ -1,5 +1,5 @@
 #!/bin/sh
-# Strict POSIX sh launcher for OpenWrt / BusyBox routers (musl static binary).
+# Strict POSIX sh launcher for OpenWrt / BusyBox routers (musl binary).
 # Keeps WARP identity on persistent /etc/aether and writes rotating logs to /tmp (RAM)
 # so router flash storage is never worn out.
 set -eu
@@ -13,7 +13,7 @@ elif [ -x "./aether" ]; then
   BIN="./aether"
 else
   echo "[ERROR] aether binary not found at /usr/bin/aether or ./aether." >&2
-  echo "Extract aether-linux-<arch>-musl.tar.gz and move 'aether' to /usr/bin/aether." >&2
+  echo "Extract aetherx-openwrt-<arch>-musl.tar.gz and move 'aether' to /usr/bin/aether." >&2
   exit 1
 fi
 
@@ -35,6 +35,7 @@ export AETHER_HEALTH_PROBE_FAILS="${AETHER_HEALTH_PROBE_FAILS:-2}"
 export AETHER_PERF_PROFILE="${AETHER_PERF_PROFILE:-ultralow}"
 export AETHER_DNS="${AETHER_DNS:-1.1.1.1,1.0.0.1}"
 # Bind loopback by default. To expose on LAN, set AETHER_SOCKS=192.168.1.1:1819
+# together with AETHER_PROXY_AUTH=user:pass (or AETHER_ALLOW_OPEN_PROXY=1).
 # AND set AETHER_ALLOW_FROM=192.168.1.0/24 (and optionally AETHER_PROXY_AUTH).
 export AETHER_SOCKS="${AETHER_SOCKS:-127.0.0.1:1819}"
 export AETHER_HTTP_PROXY="${AETHER_HTTP_PROXY:-127.0.0.1:1820}"

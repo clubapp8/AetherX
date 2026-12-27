@@ -30,6 +30,8 @@ ls /lib/ld-musl*.so*
 
 Get the sutable build for your platform from: https://github.com/CluvexStudio/Aether/releases/
 
+The `aetherx-build` workflow also makes `aetherx-openwrt-aarch64-musl.tar.gz` and `aetherx-openwrt-x86_64-musl.tar.gz`. These are not yet tested on a router, and there is no `armv7` package yet. Extract the archive on your PC and copy `aether` to the router. If it does not start, run `ldd /usr/bin/aether` on the router to see which library is missing.
+
 ## Copy it to the router
 
 Leave `/etc/aether` alone if it is already there.
