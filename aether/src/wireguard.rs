@@ -1258,7 +1258,20 @@ pub const WG_PREFIXES_V4: &[&str] = &[
     "188.114.98.0/24",
     "188.114.99.0/24",
     "162.159.193.0/24",
+    // More WARP WireGuard ingress ranges (the pools warpscout scans). Kept last, so the ranges
+    // above are still probed first; a network that blocks those may let these through.
+    "8.6.112.0/24",
+    "8.34.70.0/24",
+    "8.34.146.0/24",
+    "8.35.211.0/24",
+    "8.39.125.0/24",
+    "8.39.204.0/24",
+    "8.39.214.0/24",
+    "8.47.69.0/24",
 ];
+
+/// The IPv4 ranges whose addresses are also embedded in sampled IPv6 ingress addresses.
+pub(crate) const WG_V6_EMBED_PREFIXES: usize = 7;
 
 pub const WG_PREFIXES_V6: &[&str] = &[
     "2606:4700:d0::/64",
@@ -1283,6 +1296,8 @@ pub const WG_SEEDS_V4: &[&str] = &[
     "188.114.96.1",
     "188.114.97.1",
     "162.159.193.1",
+    "8.6.112.1",
+    "8.47.69.1",
 ];
 
 pub const WG_SEEDS_V6: &[&str] = &[
@@ -1316,11 +1331,23 @@ pub fn wg_seeds_v4() -> Vec<&'static str> {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
+    use std::net::IpAddr;
 
     #[test]
     fn the_documented_zero_trust_wireguard_ingress_range_is_scanned() {
         assert!(WG_PREFIXES_V4.contains(&"162.159.193.0/24"));
         assert!(WG_PREFIXES_V6.contains(&"2606:4700:100::/48"));
+    }
+
+    #[test]
+    fn the_additional_ingress_ranges_are_scanned_and_recognised() {
+        for range in ["8.6.112.0/24", "8.47.69.0/24"] {
+            assert!(WG_PREFIXES_V4.contains(&range));
+        }
+        assert!(known_endpoint(IpAddr::from([8, 6, 112, 224])));
+        assert!(!WG_PREFIXES_V4[..WG_V6_EMBED_PREFIXES]
+            .iter()
+            .any(|range| range.starts_with("8.")));
     }
 
     #[test]

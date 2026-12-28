@@ -531,7 +531,10 @@ fn build_wg_candidates(
         };
         let cidr6: Vec<Vec<Ipv6Addr>> = wireguard::wg_prefixes_v6()
             .iter()
-            .map(|c| sample_cidr_v6(c, per, wireguard::WG_PREFIXES_V4))
+            .map(|c| {
+                let embed = &wireguard::WG_PREFIXES_V4[..wireguard::WG_V6_EMBED_PREFIXES];
+                sample_cidr_v6(c, per, embed)
+            })
             .collect();
         let max6 = cidr6.iter().map(|v| v.len()).max().unwrap_or(0);
         for i in 0..max6 {
