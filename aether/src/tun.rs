@@ -1046,6 +1046,7 @@ pub fn cleanup_stale_journal(force: bool) -> Result<bool> {
         // The rule outlives a reboot and may exist without a journal.
         #[cfg(windows)]
         if force {
+            crate::wfp::remove_logged();
             remove_strict_dns();
         }
         return Ok(false);
@@ -1063,6 +1064,11 @@ pub fn cleanup_stale_journal(force: bool) -> Result<bool> {
         journal.tun_name
     );
     apply_journal_route_cleanup(&journal);
+    // Only `--cleanup` lifts the kill switch; the cleanup at startup keeps it.
+    #[cfg(windows)]
+    if force {
+        crate::wfp::remove_logged();
+    }
     let _ = std::fs::remove_file(&path);
     Ok(true)
 }
@@ -2813,8 +2819,6 @@ pub mod wintun {
 /// Eliminates spawning `netsh.exe` processes, removes Windows locale dependencies, sets low
 /// interface metric (`5`) to mitigate Windows SMHNR DNS/route preference leaks, and supports
 /// both IPv4 and IPv6 host bypass routes via `GetBestRoute2`.
-// shortcut: WFP dynamic kill-switch filters require an isolated elevated VM for safe live
-// verification; enforce route isolation via low-metric iphlpapi routes + crash-recovery journal.
 #[cfg(windows)]
 mod iphlpapi_native {
     use super::{PeerBypassEntry, Result};
@@ -3623,6 +3627,11 @@ impl RouteBackend for WindowsRouteBackend {
     }
 
     fn install_default_split_routes(&self, name: &str, has_v6: bool) -> Result<()> {
+        // Before the routes, and failing the activation: no kill switch means no traffic.
+        if crate::settings::flag("AETHER_TUN_KILL_SWITCH") {
+            crate::wfp::install(self.luid).map_err(AetherError::Io)?;
+            log::info!("[+] tun: WFP kill switch installed");
+        }
         iphlpapi_native::install_split_routes(self.luid, self.if_index, has_v6)?;
         set_adapter_dns(name, has_v6);
         if crate::settings::flag("AETHER_TUN_STRICT_DNS") {
@@ -3961,8 +3970,28 @@ const STRICT_DNS_COMMENT: &str = "aether-tun-strict-dns";
 fn strict_dns_remove_script() -> String {
     format!(
         "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{STRICT_DNS_COMMENT}' }} | \
-         Remove-DnsClientNrptRule -Force"
+         Remove-DnsClientNrptRule -Force; \
+         Get-NetFirewallRule -DisplayName '{STRICT_DNS_COMMENT}*' | Remove-NetFirewallRule"
     )
+}
+
+/// Programs that ask a DNS server on the local network themselves skip both the policy rule and
+/// the split routes (the local subnet route is more specific), so port 53 to private ranges is
+/// blocked. Public servers are already reached through the tunnel.
+#[cfg(any(windows, test))]
+fn strict_dns_block_script() -> String {
+    let ranges = "'10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16',\
+                  'fc00::/7','fe80::/10'";
+    ["UDP", "TCP"]
+        .iter()
+        .map(|protocol| {
+            format!(
+                "New-NetFirewallRule -DisplayName '{STRICT_DNS_COMMENT}' -Direction Outbound \
+                 -Action Block -Protocol {protocol} -RemotePort 53 -RemoteAddress {ranges} | Out-Null"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// A catch-all rule sends every Windows DNS Client query to these servers, so it is not asked
@@ -3982,8 +4011,9 @@ fn strict_dns_add_script(servers: &[IpAddr], has_v6: bool) -> String {
     };
     format!(
         "$ErrorActionPreference = 'Stop'; {}; \
-         Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{STRICT_DNS_COMMENT}'",
-        strict_dns_remove_script()
+         Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{STRICT_DNS_COMMENT}'; {}",
+        strict_dns_remove_script(),
+        strict_dns_block_script()
     )
 }
 
@@ -4030,6 +4060,9 @@ mod tests {
         assert!(v4.contains(&super::strict_dns_remove_script()));
         let both = super::strict_dns_add_script(&servers, true);
         assert!(both.contains("'1.1.1.1','2606:4700:4700::1111'"));
+        assert!(v4.contains("-Protocol UDP -RemotePort 53"));
+        assert!(v4.contains("-Protocol TCP -RemotePort 53"));
+        assert!(super::strict_dns_remove_script().contains("Remove-NetFirewallRule"));
     }
 
     #[test]

@@ -58,9 +58,20 @@ jobs:
         run: |
           mkdir dist
           cp LICENSE aether/include/aether.h aetherx/tests/test.* dist/
+          cp -R license-texts TRADEMARK.md dist/
+          case "$RUNNER_OS" in
+            Linux)   cp scripts/start/start-linux.sh dist/ ;;
+            macOS)   cp scripts/start/start-macos.sh dist/ ;;
+            Windows) cp scripts/start/start-windows.bat dist/ ;;
+          esac
           for f in aether aether.exe aether.dll libaether.so libaether.dylib; do
             if [ -f "aether/target/release/$f" ]; then cp "aether/target/release/$f" dist/; fi
           done
+          echo "Source code: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" > dist/SOURCE.txt
+          py=$(command -v python3 || command -v python)
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          "$py" third-party-notices.py --target "$host" --output dist/THIRD-PARTY-NOTICES.txt ||
+            echo "::warning::third-party notices were not generated; do not publish this package"
       - name: Add wintun.dll (needed for --tun)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -81,7 +92,8 @@ jobs:
             file="aetherx-${{ matrix.name }}.tar.gz"
             tar -czf "$file" -C dist .
           fi
-          gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber
+          if command -v sha256sum >/dev/null; then sha256sum "$file" > "$file.sha256"; else shasum -a 256 "$file" > "$file.sha256"; fi
+          gh release upload "$TAG" "$file" "$file.sha256" --repo "$GITHUB_REPOSITORY" --clobber
   android:
     needs: release
     permissions:
@@ -117,5 +129,79 @@ jobs:
       - name: Upload to the release
         run: |
           file="aetherx-android-${{ matrix.abi }}.tar.gz"
-          tar -czf "$file" LICENSE -C "aether/target/${{ matrix.target }}/release" aether libaether.so -C "$GITHUB_WORKSPACE/aether/include" aether.h
-          gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber
+          mkdir notices
+          cp -R LICENSE license-texts TRADEMARK.md notices/
+          echo "Source code: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" > notices/SOURCE.txt
+          python3 third-party-notices.py --target ${{ matrix.target }} --output notices/THIRD-PARTY-NOTICES.txt ||
+            echo "::warning::third-party notices were not generated; do not publish this package"
+          tar -czf "$file" -C "$GITHUB_WORKSPACE/notices" . -C "$GITHUB_WORKSPACE/aether/target/${{ matrix.target }}/release" aether libaether.so -C "$GITHUB_WORKSPACE/aether/include" aether.h
+          sha256sum "$file" > "$file.sha256"
+          gh release upload "$TAG" "$file" "$file.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+  # Static musl binaries for OpenWrt. Toolchain and build settings are those of the upstream
+  # release workflow (aetherx/ref/workflows/release.yml).
+  openwrt:
+    needs: release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, target: aarch64-unknown-linux-musl }
+          - { arch: armv7, target: armv7-unknown-linux-musleabihf }
+          - { arch: x86_64, target: x86_64-unknown-linux-musl }
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build rsync
+      - name: Install musl cross toolchain
+        run: |
+          curl -fsSL https://github.com/AmanoTeam/musl-gcc-cross/releases/download/gcc-15/x86_64-unknown-linux-gnu.tar.xz -o /tmp/musl-cross.tar.xz
+          sudo mkdir -p /opt/musl-cross
+          sudo tar -C /opt/musl-cross --strip-components=1 -xJf /tmp/musl-cross.tar.xz
+      - name: Install kernel headers into the musl sysroots
+        run: |
+          curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz -o /tmp/linux.tar.xz
+          mkdir -p /tmp/ksrc && tar -C /tmp/ksrc --strip-components=1 -xf /tmp/linux.tar.xz
+          for inc in /opt/musl-cross/*/include; do
+            [ -d "$inc" ] || continue
+            case "$inc" in
+              *aarch64*) karch=arm64 ;;
+              *armv7*|*armhf*|*arm-linux*) karch=arm ;;
+              *x86_64*) karch=x86 ;;
+              *) continue ;;
+            esac
+            rm -rf /tmp/hdr-$karch
+            make -s -C /tmp/ksrc ARCH=$karch INSTALL_HDR_PATH=/tmp/hdr-$karch headers_install
+            sudo cp -rn /tmp/hdr-$karch/include/. "$inc/"
+          done
+      - name: Build (musl)
+        working-directory: aether
+        run: |
+          t="${{ matrix.target }}"
+          under=$(echo "$t" | tr '-' '_')
+          upper=$(echo "$under" | tr '[:lower:]' '[:upper:]')
+          bin=/opt/musl-cross/bin
+          export "CARGO_TARGET_${upper}_LINKER=$bin/$t-gcc"
+          export "CC_${under}=$bin/$t-gcc"
+          export "CXX_${under}=$bin/$t-g++"
+          export "AR_${under}=$bin/$t-ar"
+          export "BINDGEN_EXTRA_CLANG_ARGS_${under}=--target=$t --sysroot=/opt/musl-cross/$t"
+          export RUSTFLAGS="--cfg libc_unstable_musl_v1_2_3"
+          cargo build --release --locked --bin aether --target "$t"
+          file "target/$t/release/aether"
+      - name: Upload to the release
+        run: |
+          mkdir dist
+          cp "aether/target/${{ matrix.target }}/release/aether" scripts/start/start-openwrt.sh LICENSE TRADEMARK.md dist/
+          cp -R license-texts aether/examples/openwrt dist/
+          echo "Source code: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" > dist/SOURCE.txt
+          python3 third-party-notices.py --target ${{ matrix.target }} --output dist/THIRD-PARTY-NOTICES.txt ||
+            echo "::warning::third-party notices were not generated; do not publish this package"
+          file="aetherx-openwrt-${{ matrix.arch }}-musl.tar.gz"
+          tar -czf "$file" -C dist .
+          sha256sum "$file" > "$file.sha256"
+          gh release upload "$TAG" "$file" "$file.sha256" --repo "$GITHUB_REPOSITORY" --clobber

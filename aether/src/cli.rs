@@ -85,12 +85,16 @@ Connection:
   --tun-block-ipv6         install IPv6 blackhole split routes when --tun runs IPv4-only (prevents leaks)
   --tun-no-route           configure the TUN interface without installing split
                            default routes or a peer bypass route
-  --tun-kill-switch        block traffic while reconnecting; needs --egress-iface or --mark
+  --tun-kill-switch        block traffic while reconnecting; needs --egress-iface or --mark.
+                           (Windows) stays after a crash until --cleanup
   --tun-strict-dns         (Windows) send all system DNS to the --dns servers; see --cleanup
   --tun-bypass-private     drop RFC1918/link-local/multicast/loopback destinations
                            at the TUN boundary (keeps 198.18.0.0/15 Fake-IP)
   --wintun-dll <path>      absolute path to wintun.dll on Windows (default: next
                            to aether.exe)
+  --service-install [...]  (Windows) install and start a service with these options
+                           (default --auto --tun); run from under Program Files
+  --service-uninstall      (Windows) stop and delete the service
   --cleanup                clean stale TUN routes from crash-recovery journal and exit
   --upstream <url>         dial out through a proxy already running here, e.g.
                            socks5://127.0.0.1:1080 or http://user:pass@host:8080;

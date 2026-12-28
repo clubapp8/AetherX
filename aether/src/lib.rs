@@ -59,6 +59,10 @@ pub mod tunnelping;
 pub mod upstream;
 pub mod watchdog;
 pub mod wg_prober;
+#[cfg(windows)]
+pub mod wfp;
+#[cfg(windows)]
+pub mod winsvc;
 pub mod wireguard;
 pub mod zerotrust;
 
@@ -533,15 +537,32 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             }
         }
     };
+    // A kill switch left by an earlier run would block a run that did not ask for one.
+    #[cfg(windows)]
+    if tun_active && !settings::flag("AETHER_TUN_KILL_SWITCH") {
+        wfp::remove_logged();
+    }
+    // Only a deliberate stop lifts the kill switch; a failed core or a crash leaves it in place.
+    #[cfg(windows)]
+    let service_stop = winsvc::stop_requested();
+    #[cfg(not(windows))]
+    let service_stop = std::future::pending::<()>();
     // Tear down cleanly on SIGINT/SIGTERM/CTRL_CLOSE_EVENT so TUN routes, recovery journals,
     // and child processes (psiphon/tor) are always cleaned up before exit.
     tokio::select! {
         res = until_core_end(session, core_ended) => res,
         () = control_stdio::stop_requested() => {
             log::info!("[*] stop requested over --control; closing tunnel cleanly");
+            lift_kill_switch();
+            Ok(())
+        }
+        () = service_stop => {
+            log::info!("[*] service stop requested; closing tunnel cleanly");
+            lift_kill_switch();
             Ok(())
         }
         () = tun::shutdown_signal() => {
+            lift_kill_switch();
             if tun_active {
                 log::info!("[*] shutdown signal received; tearing down TUN and restoring routes");
             } else {
@@ -549,6 +570,13 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn lift_kill_switch() {
+    #[cfg(windows)]
+    if settings::flag("AETHER_TUN_KILL_SWITCH") {
+        wfp::remove_logged();
     }
 }
 
